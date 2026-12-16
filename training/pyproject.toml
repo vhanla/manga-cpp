@@ -1,0 +1,25 @@
+[project]
+name = "manga-finetune"
+version = "0.1.0"
+description = "Offline fine-tuning for manga-colorization-v2, exporting weights_fp16.bin for the C++ engine"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "datasets",
+    "huggingface_hub",
+    "numpy",
+    "pillow",
+    "torch",
+    "torchvision",
+]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu124" }
+torchvision = { index = "pytorch-cu124" }
+
+[[tool.uv.index]]
+name = "pytorch-cu124"
+url = "https://download.pytorch.org/whl/cu124"
+explicit = true
+
+[tool.uv]
+package = false
