@@ -98,4 +98,20 @@ void lab_fuse_highres_u8(const GpuTensor& low_rgb,
                          std::uint8_t* out_bgr_device,
                          LabFuseParams params = {}, cudaStream_t stream = 0);
 
+// Optional Anime4K-style finish over a BGR8 buffer: Sobel luminance
+// gradient + directional (along-gradient) deblur sharpening, optionally
+// preceded by a 2x Catmull-Rom bicubic upscale with sharpening applied at
+// the upscaled resolution. Buffers are allocated from the caller's arena
+// at exactly w*upscale x h*upscale (no fixed caps); when strength == 0 and
+// upscale == 1 the source buffer is returned untouched, and when the
+// arena cannot hold an intermediate the finish degrades gracefully to
+// the previous stage instead of failing the whole job.
+struct Anime4kOutput {
+    const std::uint8_t* data = nullptr;
+    int w = 0, h = 0;
+};
+Anime4kOutput anime4k_finish_u8(const std::uint8_t* src_bgr, int w, int h,
+                                float strength, int upscale_factor,
+                                GpuArena& arena, cudaStream_t stream = 0);
+
 }  // namespace manga

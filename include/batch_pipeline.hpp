@@ -26,6 +26,8 @@ struct BatchConfig {
     int encode_workers = 3;
     int ring_slots = 4;
     int max_long_side = 576;
+    float anime4k_strength = 0.0f;  // 0 = off (default output unchanged)
+    int upscale_factor = 1;         // 1 or 2
 };
 
 struct BatchResult {

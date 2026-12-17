@@ -85,6 +85,11 @@ CudnnContext::CudnnContext(GpuArena& arena, std::size_t workspace_bytes,
         if (workspace_bytes > 0) {
             workspace_ = arena.alloc_bytes(workspace_bytes);
         }
+        // Pre-allocate the cuBLAS im2col scratch NOW, at a fixed arena
+        // offset. Allocating it lazily inside a forward pass would shift
+        // every later arena allocation between graph warmup and capture,
+        // and CUDA-graph replay would then read/write wrong buffers.
+        cublas_scratch_ = arena.alloc_bytes(64ull * 1024 * 1024);
         if (!algo_cache_path_.empty() && !retune_algo_cache) {
             (void)load_algo_cache();
         }
@@ -292,7 +297,11 @@ void conv2d_fp16(CudnnContext& ctx, const GpuTensor& input, const GpuTensor& wei
     // so the micro-benchmark below can reuse it verbatim).
     const auto run_cudnn = [&ctx, &input, &weight, bias, &output, &params,
                             stream](const ConvCacheEntry& entry) {
-        if (stream != 0) CUDNN_CHECK(cudnnSetStream(ctx.handle(), stream));
+        // Always bind the handle to the requested stream (including the
+        // legacy default): after a CUDA-graph capture the handle points at
+        // the capture stream, and skipping this for stream==0 would run
+        // fallback convolutions unordered against pack/LAB kernels.
+        CUDNN_CHECK(cudnnSetStream(ctx.handle(), stream));
         const float alpha = 1.0f;
         const float beta = 0.0f;  // alpha2 for z (=y): cuDNN 9 rejects null z
         // The fused op requires a bias tensor on cuDNN 9; bias-free convs
@@ -376,11 +385,37 @@ void conv2d_fp16(CudnnContext& ctx, const GpuTensor& input, const GpuTensor& wei
                 // Cores -- so the graph stays NCHW.)
                 std::array<cudnnConvolutionFwdAlgoPerf_t, 8> perf{};
                 int returned = 0;
-                if (stream != 0) CUDNN_CHECK(cudnnSetStream(ctx.handle(), stream));
-                CUDNN_CHECK(cudnnFindConvolutionForwardAlgorithm(
+                // Always bind the handle to the requested stream (including
+                // the legacy default): after a CUDA-graph capture the handle
+                // points at the capture stream, and skipping this for
+                // stream==0 would run fallback convolutions unordered
+                // against pack/LAB kernels.
+                CUDNN_CHECK(cudnnSetStream(ctx.handle(), stream));
+                cudnnStatus_t find_status = cudnnFindConvolutionForwardAlgorithm(
                     ctx.handle(), entry.in_desc, entry.filter_desc, entry.conv_desc,
                     entry.out_desc, static_cast<int>(perf.size()), &returned,
-                    perf.data()));
+                    perf.data());
+                if (find_status != CUDNN_STATUS_SUCCESS) {
+                    // Benchmarking Find allocates candidate workspaces
+                    // internally and can fail with
+                    // INTERNAL_ERROR_DEVICE_ALLOCATION_FAILED when the
+                    // arena + desktop leave little free VRAM (observed on
+                    // first 1024packed / square shapes). The preset
+                    // heuristic query allocates nothing: fall back to it
+                    // and let the selection + validation below decide.
+                    returned = 0;
+                    const cudnnStatus_t heur_status =
+                        cudnnGetConvolutionForwardAlgorithm_v7(
+                            ctx.handle(), entry.in_desc, entry.filter_desc,
+                            entry.conv_desc, entry.out_desc,
+                            static_cast<int>(perf.size()), &returned, perf.data());
+                    if (heur_status != CUDNN_STATUS_SUCCESS || returned <= 0) {
+                        fail(std::string("cuDNN algorithm search failed: find=") +
+                             cudnnGetErrorString(find_status) + " heuristic=" +
+                             cudnnGetErrorString(heur_status));
+                    }
+                    for (int i = 0; i < returned; ++i) perf[i].time = 0.0f;
+                }
                 bool found = false;
                 // GEMM-family only: the fused bias op rejects other
                 // families, and IMPLICIT_PRECOMP_GEMM entries fail with

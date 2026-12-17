@@ -59,6 +59,23 @@ continues with randomly initialized VGG features and prints a warning.
   crops), combined cosine-distance + L1 on patch embeddings, logged as
   `loss_dino`. Only instantiated when `--semantic-weight > 0`; at the
   default `0.0` nothing is downloaded and training is unchanged.
+- **Adversarial (optional PatchGAN)**: a conditioned N-layer PatchGAN
+  discriminator (`training/discriminator.py`, spectral-normalized convs +
+  LeakyReLU(0.2), receiving `concat([bw_ch0, rgb], dim=1)`) with hinge
+  losses counteracts the L1 "regression to the mean" (washed-out sepia on
+  hint-less objects) by judging whether each 70x70 patch looks like a real
+  colorization coherent with the line art. It is the "art director" of the
+  teachers above: it does not know your palette, it only punishes patches
+  no human palette would produce. Logged as `loss_g_adv` (generator side,
+  weighted by `--adv-weight`) and `loss_d` (discriminator side). Strictly
+  opt-in: at the default `--adv-weight 0.0` the discriminator and its
+  optimizer are never instantiated (identical VRAM and logs). The
+  discriminator step runs once per full G optimizer step, respecting
+  `--grad-accum`, under BF16 autocast; `discriminator`/`disc_optimizer`
+  are saved in checkpoints only when active and ignored by
+  `export_to_cpp.py`. Typical starting point: `--adv-weight 0.05`;
+  watch the balance — if `loss_d` collapses to ~0 the discriminator is
+  winning outright (lower `--disc-lr` or the adv weight).
 
 ### Training (`train.py`)
 
@@ -96,7 +113,7 @@ Defaults are tuned for a 4 GB GTX 1650:
 
 Key flags: `--data-dir` (required), `--crop-size`, `--batch-size`,
 `--grad-accum`, `--epochs`, `--max-steps`, `--lr`, `--unfreeze-encoder`,
-`--num-workers`, `--seed`.
+`--adv-weight`, `--disc-lr`, `--num-workers`, `--seed`.
 
 ### Gestión de Checkpoints e Hitos
 
@@ -105,7 +122,10 @@ Key flags: `--data-dir` (required), `--crop-size`, `--batch-size`,
   hitos intermedios se escriben en `training/checkpoints/` (con
   `--save-every`) junto a sus cuadrículas de validación
   (`val_step{N}.png`); `last.pth` se sobrescribe en cada guardado y refleja
-  el estado más reciente.
+  el estado más reciente. Con `--adv-weight > 0` la cápsula añade además
+  `discriminator` y `disc_optimizer` (pueden restaurarse al reanudar);
+  sin adversario la estructura del checkpoint es la histórica y
+  `export_to_cpp.py` exporta solo `model` en ambos casos.
 - **Tamaño y frecuencia**: cada checkpoint `.pth` incluye los pesos del
   modelo y el estado del optimizador AdamW (momentos del subconjunto
   entrenable), con un tamaño típico de **250-350 MB** por archivo. Se
@@ -222,6 +242,41 @@ estos mismos módulos sin duplicar código:
    notebook y exporta `weights_finetuned.bin` listo para descargar y usar
    con `./build/manga_colorizer` o `manga_gui` vía `--weights`.
 
+## Preparación de cómics (.cbz/.cbr) — `prepare_comics.py`
+
+Convierte colecciones de cómics a color en páginas listas para entrenar
+(lado menor 512 px, JPG q95), filtrando portadas y páginas atípicas:
+
+```sh
+uv run python prepare_comics.py --src-dir ~/comics --out-dir data/prepared
+uv run python prepare_comics.py --src-dir ~/comics --out-dir data/prepared \
+    --skip-first 2 --skip-last 2 --min-size 400 --target-short-side 512
+```
+
+- **Fuentes**: recursivo sobre `.cbz/.cbr/.rar/.zip` (zipfile para cbz/zip;
+  `unrar`/`7z`/`bsdtar` para cbr/rar) y carpetas con imágenes, cada tomo en
+  paralelo (`--workers`) extrayéndose a un temporal que se borra al acabar.
+  Las páginas se ordenan naturalmente (`page2` antes que `page10`).
+- **Filtros por tomo** (en este orden, con desglose final por categoría):
+  posicional (`--skip-first/--skip-last`, def. 2/2: portada + interior de
+  cubierta y viceversa), tamaño (`--min-size`, def. 400), B/N
+  (`mean(|R-G|+|G-B|) < 5.0`), aspecto (`|ar − mediana|/mediana > --aspect-tol`,
+  def. 0.08: elimina dobles páginas y encartes) y full-bleed
+  (`--filter-full-bleed` por defecto: anillo exterior del 3 %; se descarta si
+  la luminancia de borde es < 175 y además anómala frente a la mediana del
+  tomo o muy saturada — las interiores tienen márgenes claros).
+- **Limpieza de papel** (`--clean-paper` por defecto): estiramiento de
+  niveles al percentil 99.2 de luminancia (ganancia uniforme) para
+  neutralizar el amarilleamiento sin quemar el color.
+- Salida: `<tomo>_<pagina>.jpg` con el lado menor en
+  `--target-short-side` (def. 512, Lanczos), lista para `--data-dir`.
+
+Para subir el resultado rápido a Colab:
+
+```sh
+tar -cf comics_preparados.tar -C training/data/prepared_comics .
+# en Colab:  !tar -xf comics_preparados.tar -C /content/data
+```
 ## Scenarios
 
 ### 1. Smoke test (no dataset needed)
@@ -238,7 +293,11 @@ runs the real C++ binary with the fine-tuned weights. Expect
 batch 2 with `--semantic-weight 0.15`, asserts a finite `loss_dino` in
 the log, and likewise exports and verifies with the C++ binary
 (recommended for classic comics and complex scenes; first run downloads
-DINOv2 into the torch hub cache).
+DINOv2 into the torch hub cache). Variant: `--adv` (optionally combined
+with `--semantic`) runs 3 steps at crop 256 / batch 2 with
+`--adv-weight 0.05`, asserts `loss_g_adv`/`loss_d` in the log and the
+discriminator keys in the checkpoint, then exports and verifies with the
+C++ binary like the standard smoke.
 
 ### 2. Standard fine-tune
 

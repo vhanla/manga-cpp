@@ -1,10 +1,13 @@
 // manga_gui entry point: window/frame loop, texture lifetime, keyboard /
-// clipboard / drag-drop plumbing and the background inference worker.
-// All GPU inference runs on the worker thread through MangaEngine; the UI
-// thread only snapshots jobs and uploads finished results as textures.
+// clipboard / drag-drop plumbing, the comic reader (archive/folder sources
+// with an LRU colorized-page cache and lookahead prefetch) and the
+// background inference worker. All GPU inference runs on the worker thread
+// through MangaEngine; the UI thread only snapshots jobs and uploads
+// finished results as textures.
 
 #include "ui_manga.hpp"
 
+#include "archive_reader.hpp"
 #include "backend/opengl3_backend.hpp"
 #include "core/arena.hpp"
 #include "core/theme.hpp"
@@ -18,13 +21,14 @@
 #include <GLFW/glfw3.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
-#include <cmath>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -34,7 +38,7 @@
 namespace {
 
 struct Options {
-    const char* weights = nullptr;  // null = auto-resolve/config
+    const char* weights = nullptr;  // null = config/auto-resolve
     const char* input = nullptr;
     const char* screenshot = nullptr;
     int frames = 3;
@@ -45,7 +49,7 @@ struct Options {
 
 void print_usage(const char* prog) {
     std::printf(
-        "usage: %s [--weights weights/weights_fp16.bin] [--input page.png]\n"
+        "usage: %s [--weights weights/weights_fp16.bin] [--input page.png|comic.cbz|folder]\n"
         "            [--screenshot out.ppm] [--frames N] [--wait] [--size WxH]\n",
         prog);
 }
@@ -140,161 +144,22 @@ int dispatch_commands(OpenGL3Backend& backend, UIContext& ui) {
     return drawn;
 }
 
-// ---- background inference worker -------------------------------------------
-struct Worker {
-    manga::MangaEngine& engine;
-    std::thread thread;
-    std::mutex mutex;
-    std::condition_variable cv;
-    bool stop = false;
-    // Latest requested job (snapshot owned by the worker once posted).
-    std::vector<std::uint8_t> gray;
-    int w = 0, h = 0;
-    std::vector<manga::MangaEngine::Hint> hints;
-    manga::MangaEngine::Options opts;
-    std::filesystem::path model_path;
-    uint64_t want_gen = 0, done_gen = 0;
-    std::chrono::steady_clock::time_point last_change{};
-    // Published result.
-    bool result_ready = false;
-    bool post_only_job = false;
-    double last_full_ms = 0.0, last_post_ms = 0.0;
-    uint64_t result_gen = 0;
-    manga::MangaEngine::Image result;
-    std::string last_error;
-
-    explicit Worker(manga::MangaEngine& eng) : engine(eng) {
-        thread = std::thread([this]() { loop(); });
-    }
-    ~Worker() { stop_and_join(); }
-    void stop_and_join() {
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            stop = true;
-        }
-        cv.notify_all();
-        if (thread.joinable()) thread.join();
-    }
-
-    void post(UiState& st, bool force = false, bool post_only = false) {
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            post_only_job = post_only;
-            gray = st.gray;
-            w = st.img_w;
-            h = st.img_h;
-            hints = st.hints;
-            opts.max_long_side = kPackedSizesFor(st);
-            opts.params.black_point = st.pre_black;
-            opts.params.white_point = st.pre_white;
-            opts.params.gamma = st.pre_gamma;
-            opts.params.lab_intensity = st.lab_intensity;
-            opts.params.ink_strength = st.ink_strength;
-            opts.params.color_hold = st.color_hold;
-            opts.params.vibrance = st.vibrance;
-            model_path = st.models.empty() || st.model_index < 0 ||
-                                 st.model_index >= static_cast<int>(st.models.size())
-                             ? engine.weights_path()
-                             : st.models[static_cast<std::size_t>(st.model_index)];
-            want_gen = ++st.generation;
-            last_change = force ? std::chrono::steady_clock::now() -
-                                      std::chrono::seconds(1)
-                                : std::chrono::steady_clock::now();
-        }
-        cv.notify_all();
-    }
-
-    static int kPackedSizesFor(const UiState& st) {
-        static constexpr int kSizes[4] = {384, 576, 768, 1024};
-        const int idx = std::clamp(st.size_index, 0, 3);
-        return kSizes[idx];
-    }
-
-    void loop() {
-        while (true) {
-            std::vector<std::uint8_t> job_gray;
-            std::vector<manga::MangaEngine::Hint> job_hints;
-            manga::MangaEngine::Options job_opts;
-            std::filesystem::path job_model;
-            int job_w = 0, job_h = 0;
-            bool job_post_only = false;
-            uint64_t gen = 0;
-            {
-                std::unique_lock<std::mutex> lock(mutex);
-                cv.wait(lock, [&]() { return stop || want_gen != done_gen; });
-                if (stop) return;
-                // Debounce: only run once the UI has been quiet for 120 ms.
-                while (!stop) {
-                    const auto quiet_deadline = last_change + std::chrono::milliseconds(120);
-                    if (std::chrono::steady_clock::now() >= quiet_deadline) break;
-                    cv.wait_until(lock, quiet_deadline);
-                }
-                if (stop) return;
-                job_gray = std::move(gray);
-                job_hints = std::move(hints);
-                job_opts = opts;
-                job_model = model_path;
-                job_w = w;
-                job_h = h;
-                job_post_only = post_only_job;
-                gen = want_gen;
-            }
-            std::string error;
-            manga::MangaEngine::Image out;
-            const auto job_start = std::chrono::steady_clock::now();
-            const bool can_post_only =
-                job_post_only && engine.has_cached_result() &&
-                engine.cached_image_size() == std::pair<int, int>{job_w, job_h};
-            if (can_post_only) {
-                // Cached raw output + preprocessed gray live in the engine:
-                // a LAB pass only, no forward re-run.
-                out = engine.reapply_post(job_opts.params, &error);
-            } else {
-                if (engine.weights_path() != job_model) {
-                    engine.load_weights(job_model, &error);
-                }
-                if (error.empty()) {
-                    out = engine.colorize_gray(job_gray.data(), job_w, job_h, job_hints,
-                                               job_opts, &error);
-                }
-            }
-            const double job_ms = std::chrono::duration<double, std::milli>(
-                                      std::chrono::steady_clock::now() - job_start)
-                                      .count();
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                if (can_post_only) {
-                    last_post_ms = job_ms;
-                } else {
-                    last_full_ms = job_ms;
-                }
-                done_gen = gen;
-                if (gen == want_gen && !out.rgba.empty()) {
-                    result = std::move(out);
-                    result_ready = true;
-                    result_gen = gen;
-                }
-                if (!error.empty()) last_error = error;
-            }
-            cv.notify_all();
-        }
-    }
-
-    bool busy() {
-        std::lock_guard<std::mutex> lock(mutex);
-        return want_gen != done_gen;
-    }
-};
-
-// ---- hints sidecar (.hints.json) -------------------------------------------
+// ---- hints sidecar persistence ---------------------------------------------
 std::filesystem::path sidecar_path(const std::filesystem::path& image_path) {
     return image_path.parent_path() / (image_path.stem().string() + ".hints.json");
 }
 
-void save_sidecar(const std::filesystem::path& image_path,
-                  const std::vector<manga::MangaEngine::Hint>& hints) {
-    if (image_path.empty()) return;
-    std::ofstream out(sidecar_path(image_path));
+std::filesystem::path book_page_sidecar(const manga::ComicBook& book, int page) {
+    char name[64];
+    std::snprintf(name, sizeof(name), "page_%03d.json", page + 1);
+    return book.source_path().parent_path() / (book.stem() + ".hints") / name;
+}
+
+void save_hints_file(const std::filesystem::path& path,
+                     const std::vector<manga::MangaEngine::Hint>& hints) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream out(path);
     if (!out) return;
     out << "{\"hints\":[";
     for (std::size_t i = 0; i < hints.size(); ++i) {
@@ -307,24 +172,22 @@ void save_sidecar(const std::filesystem::path& image_path,
     out << "]}\n";
 }
 
-std::vector<manga::MangaEngine::Hint> load_sidecar(const std::filesystem::path& image_path) {
+std::vector<manga::MangaEngine::Hint> load_hints_file(const std::filesystem::path& path) {
     std::vector<manga::MangaEngine::Hint> hints;
-    if (image_path.empty()) return hints;
-    std::ifstream in(sidecar_path(image_path));
+    std::ifstream in(path);
     if (!in) return hints;
     const std::string text((std::istreambuf_iterator<char>(in)),
                            std::istreambuf_iterator<char>());
-    // Tolerant scan: each hint object carries the same six integer fields.
     std::size_t pos = 0;
     while (true) {
-        const std::size_t begin = text.find("{\"x\":", pos);
+        const std::size_t begin = text.find("\"x\"", pos);
         if (begin == std::string::npos) break;
         manga::MangaEngine::Hint hint;
         int r = 255, g = 255, b = 255;
         int consumed = 0;
         const int got = std::sscanf(text.c_str() + begin,
-                                    "{ \"x\" : %d , \"y\" : %d , \"r\" : %d , "
-                                    "\"g\" : %d , \"b\" : %d , \"radius\" : %d }%n",
+                                    "\"x\" : %d , \"y\" : %d , \"r\" : %d , "
+                                    "\"g\" : %d , \"b\" : %d , \"radius\" : %d%n",
                                     &hint.x, &hint.y, &r, &g, &b, &hint.radius, &consumed);
         if (got == 6 && consumed > 0) {
             hint.r = static_cast<std::uint8_t>(std::clamp(r, 0, 255));
@@ -339,8 +202,295 @@ std::vector<manga::MangaEngine::Hint> load_sidecar(const std::filesystem::path& 
     return hints;
 }
 
-}  // namespace
+std::vector<manga::MangaEngine::Hint> load_page_hints(const manga::ComicBook& book,
+                                                      int page) {
+    return load_hints_file(book_page_sidecar(book, page));
+}
 
+// ---- background inference worker -------------------------------------------
+struct Worker {
+    struct Job {
+        enum class Kind { Full, PostOnly, Page } kind = Kind::Full;
+        uint64_t gen = 0;      // UI generation (Full/PostOnly/current Page)
+        uint64_t nav_gen = 0;  // navigation generation (Page jobs)
+        std::vector<std::uint8_t> gray;
+        int w = 0, h = 0;
+        std::vector<manga::MangaEngine::Hint> hints;
+        bool hints_from_sidecar = false;
+        manga::MangaEngine::Options opts;
+        int size_index = 1;
+        std::filesystem::path model_path;
+        std::shared_ptr<manga::ComicBook> book;
+        int page = -1;
+        std::chrono::steady_clock::time_point last_change{};
+    };
+
+    struct Publication {
+        bool ready = false;
+        uint64_t gen = 0;
+        int page = -1;
+        bool was_post_only = false;
+        int size_index = 1;
+        manga::MangaEngine::ColorizeParams params;
+        std::vector<manga::MangaEngine::Hint> hints;
+        manga::MangaEngine::Image image;
+        double elapsed_ms = 0.0;
+        std::string error;
+    };
+
+    manga::MangaEngine& engine;
+    std::thread thread;
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::deque<Job> queue_;
+    bool stop = false;
+    bool running_ = false;
+    uint64_t latest_gen_ = 0;
+    int running_page_ = -1;  // page of the job currently executing, if any
+    std::string last_error_;
+    double last_full_ms_ = 0.0, last_post_ms_ = 0.0;
+    Publication pub_;
+    std::atomic<uint64_t> nav_gen_{0};
+    std::uint8_t* pinned_ = nullptr;
+    static constexpr std::size_t kPinnedCapacity = 64ull * 1024 * 1024;
+
+    explicit Worker(manga::MangaEngine& eng) : engine(eng) {
+        CUDA_CHECK(cudaMallocHost(&pinned_, kPinnedCapacity));
+        thread = std::thread([this]() { loop(); });
+    }
+    ~Worker() { stop_and_join(); }
+    void stop_and_join() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop = true;
+        }
+        cv.notify_all();
+        if (thread.joinable()) thread.join();
+        if (pinned_ != nullptr) {
+            cudaFreeHost(pinned_);
+            pinned_ = nullptr;
+        }
+    }
+    void set_nav_generation(uint64_t v) {
+        nav_gen_.store(v);
+        cv.notify_all();
+    }
+    bool busy() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return running_ || !queue_.empty();
+    }
+
+    static manga::MangaEngine::Options snapshot_opts(const UiState& st) {
+        static constexpr int kSizes[4] = {384, 576, 768, 1024};
+        manga::MangaEngine::Options o;
+        o.max_long_side = kSizes[std::clamp(st.size_index, 0, 3)];
+        o.params.black_point = st.pre_black;
+        o.params.white_point = st.pre_white;
+        o.params.gamma = st.pre_gamma;
+        o.params.lab_intensity = st.lab_intensity;
+        o.params.ink_strength = st.ink_strength;
+        o.params.color_hold = st.color_hold;
+        o.params.vibrance = st.vibrance;
+        o.params.anime4k_strength = st.anime4k_strength;
+        o.params.upscale_factor = st.upscale2x ? 2 : 1;
+        return o;
+    }
+    std::filesystem::path model_path_for(const UiState& st) {
+        if (st.models.empty() || st.model_index < 0 ||
+            st.model_index >= static_cast<int>(st.models.size())) {
+            return engine.weights_path();
+        }
+        return st.models[static_cast<std::size_t>(st.model_index)];
+    }
+
+    void post_full(UiState& st, bool force) {
+        Job job;
+        job.kind = Job::Kind::Full;
+        job.page = st.page_index;
+        job.size_index = st.size_index;
+        job.gray = st.gray;
+        job.w = st.img_w;
+        job.h = st.img_h;
+        job.hints = st.hints;
+        job.opts = snapshot_opts(st);
+        job.model_path = model_path_for(st);
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            job.gen = ++st.generation;
+            latest_gen_ = job.gen;
+            job.last_change = force ? std::chrono::steady_clock::now() -
+                                          std::chrono::seconds(1)
+                                    : std::chrono::steady_clock::now();
+            queue_.clear();
+            queue_.push_front(std::move(job));
+        }
+        cv.notify_all();
+    }
+
+    void post_postonly(UiState& st) {
+        Job job;
+        job.kind = Job::Kind::PostOnly;
+        job.page = st.page_index;
+        job.size_index = st.size_index;
+        job.w = st.img_w;
+        job.h = st.img_h;
+        job.opts = snapshot_opts(st);
+        job.model_path = model_path_for(st);
+        // Gray/hints are only needed for the full-forward fallback.
+        if (!engine.has_cached_result() ||
+            engine.cached_image_size() != std::pair<int, int>{st.img_w, st.img_h}) {
+            job.gray = st.gray;
+            job.hints = st.hints;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            job.gen = ++st.generation;
+            latest_gen_ = job.gen;
+            job.last_change = std::chrono::steady_clock::now();
+            queue_.erase(std::remove_if(queue_.begin(), queue_.end(),
+                                         [](const Job& j) {
+                                             return j.kind == Job::Kind::PostOnly;
+                                         }),
+                         queue_.end());
+            queue_.push_front(std::move(job));
+        }
+        cv.notify_all();
+    }
+
+    void post_page(UiState& st, int page, bool current) {
+        Job job;
+        job.kind = Job::Kind::Page;
+        job.page = page;
+        job.size_index = st.size_index;
+        job.book = st.book;
+        job.opts = snapshot_opts(st);
+        job.model_path = model_path_for(st);
+        job.nav_gen = nav_gen_.load();
+        job.last_change = std::chrono::steady_clock::now();
+        if (current) {
+            job.gen = ++st.generation;
+            job.hints = st.hints;
+            std::lock_guard<std::mutex> lock(mutex);
+            latest_gen_ = job.gen;
+            queue_.erase(std::remove_if(queue_.begin(), queue_.end(),
+                                         [](const Job& j) {
+                                             return j.kind == Job::Kind::Page;
+                                         }),
+                         queue_.end());
+            queue_.push_front(std::move(job));
+        } else {
+            job.hints_from_sidecar = true;
+            std::lock_guard<std::mutex> lock(mutex);
+            if (running_page_ == page) return;
+            for (const Job& queued : queue_) {
+                if (queued.kind == Job::Kind::Page && queued.page == page) return;
+            }
+            if (queue_.size() >= 6) return;
+            queue_.push_back(std::move(job));
+        }
+        cv.notify_all();
+    }
+
+    void loop() {
+        while (true) {
+            Job job;
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                while (!stop) {
+                    if (queue_.empty()) {
+                        cv.wait(lock);
+                        continue;
+                    }
+                    Job& front = queue_.front();
+                    if (front.kind == Job::Kind::Page &&
+                        front.nav_gen != nav_gen_.load()) {
+                        queue_.pop_front();  // cancelled by navigation
+                        continue;
+                    }
+                    if (front.kind != Job::Kind::Page) {
+                        const auto deadline =
+                            front.last_change + std::chrono::milliseconds(120);
+                        if (std::chrono::steady_clock::now() < deadline) {
+                            cv.wait_until(lock, deadline);
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if (stop) return;
+                if (queue_.empty()) continue;
+                job = std::move(queue_.front());
+                queue_.pop_front();
+                running_ = true;
+                running_page_ = job.page;
+            }
+
+            std::string error;
+            manga::MangaEngine::Image out;
+            const auto job_start = std::chrono::steady_clock::now();
+            bool effective_post = false;
+            const bool can_post =
+                job.kind != Job::Kind::Page && engine.has_cached_result() &&
+                engine.cached_image_size() == std::pair<int, int>{job.w, job.h};
+            if (job.kind == Job::Kind::PostOnly && can_post) {
+                out = engine.reapply_post(job.opts.params, &error);
+                effective_post = !out.rgba.empty();
+            } else {
+                if (engine.weights_path() != job.model_path) {
+                    engine.load_weights(job.model_path, &error);
+                }
+                if (error.empty()) {
+                    if (job.kind == Job::Kind::Page) {
+                        const std::vector<std::uint8_t> bytes =
+                            job.book->read_page_bytes(static_cast<std::size_t>(job.page));
+                        if (job.hints_from_sidecar) {
+                            job.hints = load_page_hints(*job.book, job.page);
+                        }
+                        int pw = 0, ph = 0;
+                        if (manga::decode_gray_from_memory(bytes.data(), bytes.size(), "",
+                                                           pinned_, kPinnedCapacity, pw,
+                                                           ph, error)) {
+                            out = engine.colorize_gray(pinned_, pw, ph, job.hints,
+                                                       job.opts, &error);
+                        }
+                    } else {
+                        out = engine.colorize_gray(job.gray.data(), job.w, job.h,
+                                                   job.hints, job.opts, &error);
+                    }
+                }
+            }
+            const double job_ms = std::chrono::duration<double, std::milli>(
+                                      std::chrono::steady_clock::now() - job_start)
+                                      .count();
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                running_ = false;
+                running_page_ = -1;
+                if (effective_post) {
+                    last_post_ms_ = job_ms;
+                } else {
+                    last_full_ms_ = job_ms;
+                }
+                if (!error.empty()) last_error_ = error;
+                if (!out.rgba.empty()) {
+                    pub_.ready = true;
+                    pub_.gen = job.gen;
+                    pub_.page = job.page;
+                    pub_.was_post_only = effective_post;
+                    pub_.size_index = job.size_index;
+                    pub_.params = job.opts.params;
+                    pub_.hints = job.hints;
+                    pub_.image = std::move(out);
+                    pub_.elapsed_ms = job_ms;
+                    pub_.error = error;
+                }
+            }
+            cv.notify_all();
+        }
+    }
+};
+
+// ---- GUI configuration (persisted in XDG_CONFIG_HOME) -----------------------
 struct GuiConfig {
     std::string weights;
     int size_index = 1;
@@ -375,7 +525,7 @@ GuiConfig load_gui_config() {
             cfg.size_index = std::clamp(std::atoi(value.c_str()), 0, 3);
         } else if (key == "lab_intensity") {
             cfg.lab_intensity =
-                std::clamp(static_cast<float>(std::atof(value.c_str())), 0.0f, 1.5f);
+                std::clamp(static_cast<float>(std::atof(value.c_str())), 0.0f, 1.0f);
         }
     }
     return cfg;
@@ -391,6 +541,32 @@ void save_gui_config(const GuiConfig& cfg) {
     out << "size_index=" << cfg.size_index << "\n";
     out << "lab_intensity=" << cfg.lab_intensity << "\n";
 }
+
+bool hints_equal(const std::vector<manga::MangaEngine::Hint>& a,
+                 const std::vector<manga::MangaEngine::Hint>& b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (a[i].x != b[i].x || a[i].y != b[i].y || a[i].r != b[i].r ||
+            a[i].g != b[i].g || a[i].b != b[i].b || a[i].radius != b[i].radius) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool cache_key_matches(const PageCacheEntry& entry, const UiState& st, int page) {
+    return entry.page == page && entry.size_index == st.size_index &&
+           entry.pre_black == st.pre_black && entry.pre_white == st.pre_white &&
+           entry.pre_gamma == st.pre_gamma &&
+           entry.lab_intensity == st.lab_intensity &&
+           entry.ink_strength == st.ink_strength &&
+           entry.color_hold == st.color_hold && entry.vibrance == st.vibrance &&
+           entry.anime4k_strength == st.anime4k_strength &&
+           entry.upscale_factor == (st.upscale2x ? 2 : 1) &&
+           hints_equal(entry.hints, st.hints);
+}
+
+}  // namespace
 
 int main(int argc, char** argv) {
     const Options options = parse_options(argc, argv);
@@ -456,6 +632,7 @@ int main(int argc, char** argv) {
         state.show_settings = true;
         state.status = "Engine not loaded - fix the weights path in Settings";
     }
+
     UIContext ui;
     ui.theme = &theme_faceforge();
 
@@ -487,14 +664,14 @@ int main(int argc, char** argv) {
     const auto upload_to_texture = [&](const std::uint8_t* rgba, int w, int h) {
         return backend.create_texture_rgba(rgba, w, h, w * 4);
     };
-    const auto open_gray = [&](const std::uint8_t* gray, int w, int h,
-                               const std::filesystem::path& path) {
+
+    // Loads a decoded grayscale page into the state + base texture.
+    const auto load_gray_into_state = [&](const std::uint8_t* gray, int w, int h) {
         state.gray.assign(gray, gray + static_cast<std::size_t>(w) * h);
         state.img_w = w;
         state.img_h = h;
-        state.current_path = path;
-        state.hints = load_sidecar(path);
         state.selected_hint = -1;
+        state.drag_hint = -1;
         state.zoom = 1.0f;
         state.pan_x = state.pan_y = 0.0f;
         state.has_result = false;
@@ -509,15 +686,132 @@ int main(int argc, char** argv) {
             rgba[i * 4 + 3] = 255;
         }
         state.base_tex = upload_to_texture(rgba.data(), w, h);
+    };
+
+    const auto schedule_prefetch = [&](int page) {
+        if (!worker_ptr || !state.book || page < 0 ||
+            page >= static_cast<int>(state.book->page_count())) {
+            return;
+        }
+        for (const PageCacheEntry& entry : state.page_cache) {
+            if (entry.page == page && entry.size_index == state.size_index &&
+                entry.pre_black == state.pre_black &&
+                entry.pre_white == state.pre_white && entry.pre_gamma == state.pre_gamma &&
+                entry.lab_intensity == state.lab_intensity &&
+                entry.ink_strength == state.ink_strength &&
+                entry.color_hold == state.color_hold &&
+                entry.vibrance == state.vibrance &&
+                entry.anime4k_strength == state.anime4k_strength &&
+                entry.upscale_factor == (state.upscale2x ? 2 : 1)) {
+                return;  // already cached with these parameters
+            }
+        }
+        worker_ptr->post_page(state, page, /*current=*/false);
+    };
+    const auto schedule_prefetches = [&]() {
+        if (!state.book) return;
+        schedule_prefetch(state.page_index + 1);
+        schedule_prefetch(state.page_index + 2);
+    };
+
+    // Displays a cached page image (texture already may exist for it).
+    const auto display_image = [&](const manga::MangaEngine::Image& image) {
+        if (state.result_tex != 0) backend.destroy_texture(state.result_tex);
+        state.result_tex = upload_to_texture(image.rgba.data(), image.w, image.h);
+        state.result = image;
+        state.has_result = state.result_tex != 0;
+    };
+
+    // Comic reader navigation (book mode). Defined as a std::function-free
+    // recursive-free lambda via a pointer-like holder pattern: plain lambda
+    // capturing itself through a std::function is avoided by inlining the
+    // body at each call site through this helper object.
+    const auto navigate_to = [&](int page) {
+        if (!state.book || state.book->page_count() == 0) return;
+        page = std::clamp(page, 0, static_cast<int>(state.book->page_count()) - 1);
+        if (page == state.page_index && state.img_w > 0) return;
+        state.page_index = page;
+        const uint64_t nav = ++state.nav_generation;
+        if (worker_ptr) worker_ptr->set_nav_generation(nav);
+        std::string error;
+        int w = 0, h = 0;
+        const std::vector<std::uint8_t> bytes = state.book->read_page_bytes(
+            static_cast<std::size_t>(page));
+        if (!manga::decode_gray_from_memory(bytes.data(), bytes.size(), "", pinned_in,
+                                             kPinnedCapacity, w, h, error)) {
+            state.status = "Cannot decode page: " + error;
+            state.status_is_error = true;
+            return;
+        }
+        state.current_path = state.book->source_path();
+        load_gray_into_state(pinned_in, w, h);
+        state.hints = load_page_hints(*state.book, page);
+        state.sidecar_dirty = false;
+        state.status = "Page " + std::to_string(page + 1) + " / " +
+                       std::to_string(state.book->page_count());
+        state.status_is_error = false;
+        // Cache hit? Display immediately and prefetch ahead.
+        for (std::size_t i = 0; i < state.page_cache.size(); ++i) {
+            if (cache_key_matches(state.page_cache[i], state, page)) {
+                PageCacheEntry entry = std::move(state.page_cache[i]);
+                state.page_cache.erase(state.page_cache.begin() +
+                                       static_cast<long>(i));
+                display_image(entry.image);
+                entry.image = state.result;
+                state.page_cache.insert(state.page_cache.begin(), std::move(entry));
+                state.applied_generation = state.generation;
+                state.dirty_unapplied = false;
+                state.status = "Colorized (cache) - page " +
+                               std::to_string(page + 1);
+                schedule_prefetches();
+                return;
+            }
+        }
+        if (worker_ptr) {
+            worker_ptr->post_page(state, page, /*current=*/true);
+            schedule_prefetches();
+        }
+    };
+
+    const auto open_book = [&](const std::filesystem::path& path) {
+        std::shared_ptr<manga::ComicBook> book;
+        try {
+            book = std::make_shared<manga::ComicBook>(path);
+        } catch (const std::exception& e) {
+            state.status = std::string("Cannot open comic: ") + e.what();
+            state.status_is_error = true;
+            return;
+        }
+        state.book = book;
+        state.page_cache.clear();
+        state.page_index = -1;
+        state.current_path = path;
+        navigate_to(0);
+    };
+
+    const auto open_gray = [&](const std::uint8_t* gray, int w, int h,
+                               const std::filesystem::path& path) {
+        state.book.reset();
+        state.page_index = -1;
+        state.page_cache.clear();
+        load_gray_into_state(gray, w, h);
+        state.current_path = path;
+        state.hints = load_hints_file(sidecar_path(path));
         state.status = "Loaded " + path.filename().string();
         state.status_is_error = false;
         state.hints_changed = true;
     };
     const auto open_file = [&](const std::filesystem::path& path) {
+        if (manga::is_comic_archive_path(path) ||
+            std::filesystem::is_directory(path)) {
+            open_book(path);
+            return;
+        }
         std::string error;
         int w = 0, h = 0;
         if (!manga::decode_gray_to_buffer(path, pinned_in, kPinnedCapacity, w, h, error)) {
             state.status = "Cannot decode: " + error;
+            state.status_is_error = true;
             return;
         }
         open_gray(pinned_in, w, h, path);
@@ -529,8 +823,9 @@ int main(int argc, char** argv) {
     bool prev_c = false, prev_v = false, prev_o = false, prev_s = false, prev_comma = false,
          prev_e = false, prev_z = false, prev_y = false;
     bool prev_1 = false, prev_2 = false, prev_3 = false, prev_i = false, prev_h = false,
-         prev_f = false;
-    bool prev_del = false, prev_b = false;
+         prev_f = false, prev_b = false;
+    bool prev_right = false, prev_left = false, prev_pgdn = false, prev_pgup = false,
+         prev_home = false, prev_end = false;
     double prev_time = platform::time_seconds();
     int frame = 0;
 
@@ -550,18 +845,17 @@ int main(int argc, char** argv) {
         const bool v_hit = edge(GLFW_KEY_V, prev_v);
         const bool o_hit = edge(GLFW_KEY_O, prev_o);
         const bool s_hit = edge(GLFW_KEY_S, prev_s);
-        const bool del_hit = edge(GLFW_KEY_DELETE, prev_del);
-        const bool b_hit = edge(GLFW_KEY_B, prev_b);
         const bool comma_hit = edge(GLFW_KEY_COMMA, prev_comma);
         const bool e_hit = edge(GLFW_KEY_E, prev_e);
-        if (e_hit && ctrl) state.apply_requested = true;
         if (comma_hit && ctrl) state.settings_open_requested = true;
+        if (e_hit && ctrl) state.apply_requested = true;
         if (ui.input.focused_id == 0 && ctrl) {
             if (c_hit) state.copy_requested = true;
             if (v_hit) state.paste_requested = true;
             if (o_hit) state.open_requested = true;
             if (s_hit) state.save_requested = true;
         }
+        const bool b_hit = edge(GLFW_KEY_B, prev_b);
         if (b_hit) state.tool = UiState::Tool::Brush;
         if (edge(GLFW_KEY_1, prev_1)) state.view_mode = 0;
         if (edge(GLFW_KEY_2, prev_2)) state.view_mode = 1;
@@ -569,6 +863,7 @@ int main(int argc, char** argv) {
         if (edge(GLFW_KEY_I, prev_i)) state.tool = UiState::Tool::Picker;
         if (edge(GLFW_KEY_H, prev_h)) state.show_hints = !state.show_hints;
         if (edge(GLFW_KEY_F, prev_f)) {
+            state.fit_mode = state.fit_mode == 0 ? 1 : 0;
             state.zoom = 1.0f;
             state.pan_x = state.pan_y = 0.0f;
         }
@@ -577,16 +872,28 @@ int main(int argc, char** argv) {
             if (edge(GLFW_KEY_Y, prev_y)) hints_redo(state);
         }
         state.space_down = platform::key_raw_down(window, GLFW_KEY_SPACE);
-        if (del_hit && state.selected_hint >= 0 &&
-            state.selected_hint < static_cast<int>(state.hints.size())) {
-            hints_push_undo(state);
-            state.hints.erase(state.hints.begin() + state.selected_hint);
-            state.selected_hint = -1;
-            state.hints_changed = true;
-            state.sidecar_dirty = true;
+        if (state.book) {
+            const bool next_key = edge(GLFW_KEY_RIGHT, prev_right) ||
+                                  edge(GLFW_KEY_PAGE_DOWN, prev_pgdn);
+            const bool prev_key = edge(GLFW_KEY_LEFT, prev_left) ||
+                                  edge(GLFW_KEY_PAGE_UP, prev_pgup);
+            if (next_key) {
+                navigate_to(state.page_index + (state.reading_rtl ? -1 : 1));
+            }
+            if (prev_key) {
+                navigate_to(state.page_index + (state.reading_rtl ? 1 : -1));
+            }
+            if (edge(GLFW_KEY_HOME, prev_home)) navigate_to(0);
+            if (edge(GLFW_KEY_END, prev_end)) {
+                navigate_to(static_cast<int>(state.book->page_count()) - 1);
+            }
+        }
+        if (state.nav_target >= 0) {
+            const int target = state.nav_target;
+            state.nav_target = -1;
+            navigate_to(target);
         }
 
-        // Drag-and-drop: file paths, or raw image payloads from browsers.
         if (ui.input.dropped_count > 0) {
             for (int i = 0; i < ui.input.dropped_count; ++i) {
                 const char* path = ui.input.dropped_files[i];
@@ -614,8 +921,13 @@ int main(int argc, char** argv) {
         }
 
         // Sidecar persistence for hint edits.
-        if (state.sidecar_dirty && !state.current_path.empty()) {
-            save_sidecar(state.current_path, state.hints);
+        if (state.sidecar_dirty) {
+            if (state.book && state.page_index >= 0) {
+                save_hints_file(book_page_sidecar(*state.book, state.page_index),
+                                state.hints);
+            } else if (!state.current_path.empty()) {
+                save_hints_file(sidecar_path(state.current_path), state.hints);
+            }
             state.sidecar_dirty = false;
         }
 
@@ -632,7 +944,11 @@ int main(int argc, char** argv) {
                 state.hints.empty()
                     ? "Colorizing (no hints)..."
                     : "Colorizing (" + std::to_string(state.hints.size()) + " hints)...";
-            worker_ptr->post(state, /*force=*/true, /*post_only=*/!full_job);
+            if (full_job) {
+                worker_ptr->post_full(state, /*force=*/true);
+            } else {
+                worker_ptr->post_postonly(state);
+            }
             state.hints_changed = false;
         } else if (state.img_w > 0 && worker_ptr && !state.auto_apply) {
             // Manual mode: edits only accumulate until Apply is pressed.
@@ -642,95 +958,140 @@ int main(int argc, char** argv) {
             }
             state.hints_changed = false;
             state.post_changed = false;
-        }
-
-        // Post-only sliders: reapply the LAB finish on the cached raw
-        // output (no forward pass), debounced like full jobs.
-        if (state.post_changed && state.img_w > 0 && worker_ptr &&
-            !state.hints_changed) {
-            worker_ptr->post(state, /*force=*/false, /*post_only=*/true);
-            state.post_changed = false;
-        }
-
-        // Debounced inference job from UI edits.
-        if (state.hints_changed && state.img_w > 0 && worker_ptr) {
-            state.last_job_hint_count = static_cast<int>(state.hints.size());
-            state.status =
-                state.hints.empty()
-                    ? "Colorizing (no hints)..."
-                    : "Colorizing (" + std::to_string(state.hints.size()) + " hints)...";
-            worker_ptr->post(state);
-            state.hints_changed = false;
+        } else if (state.img_w > 0 && worker_ptr && state.auto_apply) {
+            if (state.post_changed && !state.hints_changed) {
+                worker_ptr->post_postonly(state);
+                state.post_changed = false;
+            } else if (state.hints_changed) {
+                state.last_job_hint_count = static_cast<int>(state.hints.size());
+                state.status =
+                    state.hints.empty()
+                        ? "Colorizing (no hints)..."
+                        : "Colorizing (" + std::to_string(state.hints.size()) +
+                              " hints)...";
+                worker_ptr->post_full(state, /*force=*/false);
+                state.hints_changed = false;
+                state.post_changed = false;
+            }
         }
         state.inference_busy = worker_ptr && worker_ptr->busy();
 
-        // Publish a finished result into a texture (UI thread owns GL).
+        // Publish a finished result into a texture (UI thread owns GL) and
+        // insert it into the LRU page cache.
         if (worker_ptr) {
             bool have_result = false;
-            manga::MangaEngine::Image finished;
+            Worker::Publication pub;
             std::string worker_error;
             {
                 std::lock_guard<std::mutex> lock(worker_ptr->mutex);
-                if (worker_ptr->result_ready && worker_ptr->result_gen == state.generation &&
-                    state.generation != 0) {
-                    finished = std::move(worker_ptr->result);
-                    worker_ptr->result_ready = false;
+                if (worker_ptr->pub_.ready) {
+                    pub = std::move(worker_ptr->pub_);
+                    worker_ptr->pub_ = Worker::Publication{};
                     have_result = true;
                 }
-                worker_error = worker_ptr->last_error;
-                state.inference_ms = worker_ptr->last_full_ms;
-                state.post_ms = worker_ptr->last_post_ms;
+                worker_error = worker_ptr->last_error_;
+                state.inference_ms = worker_ptr->last_full_ms_;
+                state.post_ms = worker_ptr->last_post_ms_;
             }
             if (have_result) {
                 double sampled_sat = 0.0;
                 {
                     double sat_sum = 0.0;
-                    const std::size_t px = finished.rgba.size() / 4;
+                    const std::size_t px = pub.image.rgba.size() / 4;
                     for (std::size_t si = 0; si < px; si += 997) {
-                        const int r = finished.rgba[si * 4], g = finished.rgba[si * 4 + 1],
-                                  b = finished.rgba[si * 4 + 2];
+                        const int r = pub.image.rgba[si * 4], g = pub.image.rgba[si * 4 + 1],
+                                  b = pub.image.rgba[si * 4 + 2];
                         sat_sum += std::max({r, g, b}) - std::min({r, g, b});
                     }
                     sampled_sat = px ? sat_sum / std::ceil((double)px / 997.0) : 0.0;
                     std::fprintf(stderr,
-                                 "[gui-publish] gen=%llu dims=%dx%d sampled_sat=%.2f\n",
-                                 (unsigned long long)worker_ptr->result_gen, finished.w,
-                                 finished.h, sampled_sat);
+                                 "[gui-publish] gen=%llu page=%d dims=%dx%d sampled_sat=%.2f\n",
+                                 (unsigned long long)pub.gen, pub.page, pub.image.w,
+                                 pub.image.h, sampled_sat);
                 }
-                if (state.result_tex != 0) backend.destroy_texture(state.result_tex);
-                state.result_tex =
-                    upload_to_texture(finished.rgba.data(), finished.w, finished.h);
-                const uint64_t applied_gen = worker_ptr->result_gen;
-                state.result = std::move(finished);
-                state.has_result = state.result_tex != 0;
-                if (!state.has_result) {
-                    std::fprintf(stderr, "result texture upload failed\n");
-                    state.status =
-                        "Error: result texture upload failed (GPU out of memory?)";
-                    state.status_is_error = true;
-                } else if (sampled_sat < 0.5) {
-                    // Upload worked but the result itself has no chroma (e.g.
-                    // LAB intensity at 0): say so instead of a false success.
-                    state.applied_generation = applied_gen;
-                    state.dirty_unapplied = false;
-                    state.status =
-                        "Sin color en el resultado: revisa Intensidad LAB o los hints";
-                    state.status_is_error = true;
-                } else {
-                    state.applied_generation = applied_gen;
-                    state.dirty_unapplied = false;
-                    state.status_is_error = false;
-                    state.status =
-                        state.last_job_hint_count <= 0
-                            ? "Colorized (no hints)"
-                            : "Colorized (" + std::to_string(state.last_job_hint_count) +
-                                  " hints)";
+                // Insert into the LRU cache (keyed by page + full snapshot).
+                PageCacheEntry entry;
+                entry.page = pub.page;
+                entry.size_index = pub.size_index;
+                entry.pre_black = pub.params.black_point;
+                entry.pre_white = pub.params.white_point;
+                entry.pre_gamma = pub.params.gamma;
+                entry.lab_intensity = pub.params.lab_intensity;
+                entry.ink_strength = pub.params.ink_strength;
+                entry.color_hold = pub.params.color_hold;
+                entry.vibrance = pub.params.vibrance;
+                entry.anime4k_strength = pub.params.anime4k_strength;
+                entry.upscale_factor = pub.params.upscale_factor;
+                entry.hints = pub.hints;
+                const bool matches_current =
+                    pub.page == state.page_index &&
+                    entry.size_index == state.size_index &&
+                    entry.pre_black == state.pre_black &&
+                    entry.pre_white == state.pre_white &&
+                    entry.pre_gamma == state.pre_gamma &&
+                    entry.lab_intensity == state.lab_intensity &&
+                    entry.ink_strength == state.ink_strength &&
+                    entry.color_hold == state.color_hold &&
+                    entry.vibrance == state.vibrance &&
+                    entry.anime4k_strength == state.anime4k_strength &&
+                    entry.upscale_factor == (state.upscale2x ? 2 : 1) &&
+                    hints_equal(entry.hints, state.hints) &&
+                    (pub.gen == 0 || pub.gen == state.generation);
+                entry.image = pub.image;  // copy for the cache
+                state.page_cache.erase(
+                    std::remove_if(state.page_cache.begin(), state.page_cache.end(),
+                                   [&](const PageCacheEntry& e) {
+                                       return e.page == entry.page &&
+                                              e.size_index == entry.size_index &&
+                                              e.pre_black == entry.pre_black &&
+                                              e.pre_white == entry.pre_white &&
+                                              e.pre_gamma == entry.pre_gamma &&
+                                              e.lab_intensity == entry.lab_intensity &&
+                                              e.ink_strength == entry.ink_strength &&
+                                              e.color_hold == entry.color_hold &&
+                                              e.vibrance == entry.vibrance &&
+                                              e.anime4k_strength ==
+                                                  entry.anime4k_strength &&
+                                              e.upscale_factor ==
+                                                  entry.upscale_factor &&
+                                              hints_equal(e.hints, entry.hints);
+                                   }),
+                    state.page_cache.end());
+                state.page_cache.insert(state.page_cache.begin(), std::move(entry));
+                if (state.page_cache.size() > 5) state.page_cache.pop_back();
+
+                if (matches_current) {
+                    display_image(pub.image);
+                    if (state.has_result) {
+                        state.applied_generation =
+                            pub.gen != 0 ? pub.gen : state.generation;
+                        state.dirty_unapplied = false;
+                        if (sampled_sat < 0.5) {
+                            state.status =
+                                "Sin color en el resultado: revisa Intensidad LAB o los hints";
+                            state.status_is_error = true;
+                        } else {
+                            state.status_is_error = false;
+                            state.status =
+                                state.last_job_hint_count <= 0
+                                    ? "Colorized (no hints)"
+                                    : "Colorized (" +
+                                          std::to_string(state.last_job_hint_count) +
+                                          " hints)";
+                        }
+                    } else {
+                        std::fprintf(stderr, "result texture upload failed\n");
+                        state.status =
+                            "Error: result texture upload failed (GPU out of memory?)";
+                        state.status_is_error = true;
+                    }
+                    schedule_prefetches();
                 }
             } else if (!worker_error.empty()) {
                 state.status = "Inference failed: " + worker_error;
                 state.status_is_error = true;
                 std::lock_guard<std::mutex> lock(worker_ptr->mutex);
-                worker_ptr->last_error.clear();
+                worker_ptr->last_error_.clear();
             }
         }
 
@@ -738,7 +1099,7 @@ int main(int argc, char** argv) {
         if (state.open_requested) {
             state.open_requested = false;
             const std::string path = platform::open_file_dialog(
-                "Open manga page", "*.png *.jpg *.jpeg *.webp", "");
+                "Open manga page / comic", "*.png *.jpg *.jpeg *.webp *.cbz *.cbr *.zip *.rar *.7z", "");
             if (!path.empty()) open_file(path);
         }
         if (state.paste_requested) {
@@ -746,6 +1107,7 @@ int main(int argc, char** argv) {
             std::vector<std::uint8_t> png;
             if (!platform::clipboard_get_image_png(window, png) || png.empty()) {
                 state.status = "Clipboard has no image";
+                state.status_is_error = true;
             } else {
                 std::string err;
                 int w = 0, h = 0;
@@ -754,15 +1116,16 @@ int main(int argc, char** argv) {
                     open_gray(pinned_in, w, h, {});
                 } else {
                     state.status = "Cannot decode clipboard image: " + err;
+                    state.status_is_error = true;
                 }
             }
         }
         if (state.copy_requested) {
             state.copy_requested = false;
             if (state.has_result) {
-                // RGBA -> BGR buffer for the PNG encoder.
+                const int rw = state.result.w, rh = state.result.h;
                 std::vector<std::uint8_t> bgr(
-                    static_cast<std::size_t>(state.img_w) * state.img_h * 3);
+                    static_cast<std::size_t>(rw) * rh * 3);
                 for (std::size_t i = 0; i < bgr.size() / 3; ++i) {
                     bgr[i * 3 + 0] = state.result.rgba[i * 4 + 2];
                     bgr[i * 3 + 1] = state.result.rgba[i * 4 + 1];
@@ -770,12 +1133,14 @@ int main(int argc, char** argv) {
                 }
                 std::vector<std::uint8_t> png;
                 std::string err;
-                if (manga::encode_bgr_to_memory(bgr.data(), state.img_w, state.img_h,
+                if (manga::encode_bgr_to_memory(bgr.data(), rw, rh,
                                                 "png", 92, png, err) &&
                     platform::clipboard_set_image_png(window, png.data(), png.size())) {
                     state.status = "Copied result to clipboard";
+                    state.status_is_error = false;
                 } else {
                     state.status = "Clipboard copy failed: " + err;
+                    state.status_is_error = true;
                 }
             }
         }
@@ -789,16 +1154,16 @@ int main(int argc, char** argv) {
                     std::string err;
                     if (manga::MangaEngine::save_image(state.result, path, 92, &err)) {
                         state.status = "Saved " + path;
+                        state.status_is_error = false;
                     } else {
                         state.status = "Save failed: " + err;
+                        state.status_is_error = true;
                     }
                 }
             }
         }
 
-        // Settings overlay actions (browse / open / apply). Apply either
-        // creates the engine (initial failure path) or hot-swaps the model
-        // on the worker through the regular job model path.
+        // Settings overlay actions (browse / open / apply).
         if (state.settings_browse_requested) {
             state.settings_browse_requested = false;
             std::filesystem::path current = state.weights_buf;
@@ -840,6 +1205,7 @@ int main(int argc, char** argv) {
                     if (ensure_engine(target)) {
                         state.show_settings = false;
                         state.status = "Engine loaded: " + target.filename().string();
+                        state.status_is_error = false;
                         refresh_models(target);
                         if (state.img_w > 0) state.hints_changed = true;
                     }

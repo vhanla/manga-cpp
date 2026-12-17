@@ -360,6 +360,14 @@ bool decode_gray_from_memory(const std::uint8_t* data, std::size_t size,
     return false;
 }
 
+bool decode_image_from_memory(const std::uint8_t* data, std::size_t size,
+                              const std::string& ext_hint, std::uint8_t* dst,
+                              std::size_t dst_capacity, int& out_w, int& out_h,
+                              std::string& error) {
+    return decode_gray_from_memory(data, size, ext_hint, dst, dst_capacity, out_w,
+                                   out_h, error);
+}
+
 bool encode_bgr_to_memory(const std::uint8_t* bgr, int w, int h,
                           const std::string& format, int quality,
                           std::vector<std::uint8_t>& out, std::string& error) {

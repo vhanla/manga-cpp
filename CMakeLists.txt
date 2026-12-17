@@ -9,6 +9,7 @@ set(CMAKE_CUDA_STANDARD 20)  # <span> en tensor.hpp también dentro de .cu
 set(CMAKE_CUDA_ARCHITECTURES 75)
 
 find_package(CUDAToolkit REQUIRED)
+find_package(LibArchive REQUIRED)
 find_package(Threads REQUIRED)
 
 # ---- libmanga_core: motor de inferencia (sin dependencias gráficas) -------
@@ -21,6 +22,7 @@ add_library(manga_core STATIC
     src/image_io.cpp
     src/batch_pipeline.cpp
     src/manga_engine.cpp
+    src/archive_reader.cpp
 )
 target_include_directories(manga_core PUBLIC include)
 target_link_libraries(manga_core PUBLIC
@@ -34,6 +36,7 @@ target_link_libraries(manga_core PUBLIC
     z
     Threads::Threads
 )
+target_link_libraries(manga_core PRIVATE LibArchive::LibArchive)
 # La API clásica de cuDNN 9 está marcada deprecated; sigue siendo la vía usada.
 set_source_files_properties(src/cudnn_ops.cpp PROPERTIES
     COMPILE_OPTIONS "-Wno-deprecated-declarations")

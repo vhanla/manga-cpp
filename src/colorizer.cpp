@@ -12,6 +12,8 @@
 #include "colorizer.hpp"
 
 #include <array>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -440,6 +442,14 @@ ForwardOutput Colorizer::forward(const PackedInput& packed, cudaStream_t stream)
                           (options_.with_guide ? (1LL << 62) : 0);
     const std::size_t entry_offset = arena_.used();
     const auto found = graphs_.find(key);
+    if (const char* dbg = std::getenv("MANGA_GRAPH_DEBUG"); dbg != nullptr && *dbg != '\0') {
+        std::fprintf(stderr,
+                     "[graph] key=%llx entry=%zu hit=%d exec=%p packed=%dx%d\n",
+                     (unsigned long long)key, entry_offset,
+                     found != graphs_.end() ? 1 : 0,
+                     found != graphs_.end() ? (void*)found->second.exec : nullptr,
+                     packed.dst_w, packed.dst_h);
+    }
     if (found != graphs_.end() && found->second.entry_offset == entry_offset &&
         found->second.exec != nullptr) {
         const ForwardOutput& tensors = found->second.tensors;
@@ -477,6 +487,7 @@ ForwardOutput Colorizer::forward(const PackedInput& packed, cudaStream_t stream)
         cudaGraph_t raw = nullptr;
         cudaStreamEndCapture(capture_stream_, &raw);
         if (raw != nullptr) cudaGraphDestroy(raw);
+        arena_.rewind(entry_mark);
         throw;
     }
     cudaGraph_t graph = nullptr;

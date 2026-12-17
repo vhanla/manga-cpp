@@ -826,4 +826,222 @@ void lab_fuse_highres_u8(const GpuTensor& low_rgb, const std::uint8_t* gray_orig
         params.color_hold, params.vibrance);
 }
 
+namespace {
+
+__device__ inline int ak_clampi(int v, int lo, int hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+__device__ inline float ak_smoothstep(float lo, float hi, float x) {
+    const float t = fminf(fmaxf((x - lo) / (hi - lo), 0.0f), 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+// BT.601 luma of one BGR8 pixel with edge-clamped coordinates.
+__device__ inline float ak_luma_at(const std::uint8_t* src, int w, int h, int x,
+                                   int y) {
+    const int cx = ak_clampi(x, 0, w - 1);
+    const int cy = ak_clampi(y, 0, h - 1);
+    const std::uint8_t* p = src + (static_cast<std::size_t>(cy) * w + cx) * 3;
+    return (114.0f * p[0] + 587.0f * p[1] + 299.0f * p[2]) * (1.0f / 1000.0f);
+}
+
+__device__ inline float3 ak_sample_bilinear_bgr(const std::uint8_t* src, int w,
+                                                int h, float fx, float fy) {
+    const float cx = fminf(fmaxf(fx, 0.0f), static_cast<float>(w - 1));
+    const float cy = fminf(fmaxf(fy, 0.0f), static_cast<float>(h - 1));
+    const int x0 = static_cast<int>(cx);
+    const int y0 = static_cast<int>(cy);
+    const int x1 = (x0 + 1 < w) ? x0 + 1 : x0;
+    const int y1 = (y0 + 1 < h) ? y0 + 1 : y0;
+    const float tx = cx - static_cast<float>(x0);
+    const float ty = cy - static_cast<float>(y0);
+    const std::size_t stride = static_cast<std::size_t>(w) * 3;
+    const std::uint8_t* p00 = src + static_cast<std::size_t>(y0) * stride + x0 * 3;
+    const std::uint8_t* p10 = src + static_cast<std::size_t>(y0) * stride + x1 * 3;
+    const std::uint8_t* p01 = src + static_cast<std::size_t>(y1) * stride + x0 * 3;
+    const std::uint8_t* p11 = src + static_cast<std::size_t>(y1) * stride + x1 * 3;
+    float3 out;
+    const float w00 = (1.0f - tx) * (1.0f - ty), w10 = tx * (1.0f - ty);
+    const float w01 = (1.0f - tx) * ty, w11 = tx * ty;
+    out.x = w00 * p00[0] + w10 * p10[0] + w01 * p01[0] + w11 * p11[0];
+    out.y = w00 * p00[1] + w10 * p10[1] + w01 * p01[1] + w11 * p11[1];
+    out.z = w00 * p00[2] + w10 * p10[2] + w01 * p01[2] + w11 * p11[2];
+    return out;
+}
+
+// Keys cubic weight (a = -0.5, Catmull-Rom) for bicubic sampling.
+__device__ inline float ak_cubic_weight(float x) {
+    const float ax = fabsf(x);
+    if (ax <= 1.0f) return 1.5f * ax * ax * ax - 2.5f * ax * ax + 1.0f;
+    if (ax < 2.0f) return -0.5f * ax * ax * ax + 2.5f * ax * ax - 4.0f * ax + 2.0f;
+    return 0.0f;
+}
+
+__device__ inline float3 ak_sample_bicubic_bgr(const std::uint8_t* src, int w,
+                                               int h, float fx, float fy) {
+    const int cx = static_cast<int>(floorf(fx));
+    const int cy = static_cast<int>(floorf(fy));
+    // Separable weights once per pixel (the four Catmull-Rom weights sum
+    // to 1 for any phase, clamped taps included, so no renormalization).
+    float wx[4], wy[4];
+    for (int i = 0; i < 4; ++i)
+        wx[i] = ak_cubic_weight(fx - static_cast<float>(cx - 1 + i));
+    for (int j = 0; j < 4; ++j)
+        wy[j] = ak_cubic_weight(fy - static_cast<float>(cy - 1 + j));
+    float3 acc{0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int yy = ak_clampi(cy - 1 + j, 0, h - 1);
+        const std::uint8_t* row =
+            src + (static_cast<std::size_t>(yy) * w) * 3;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int xx = ak_clampi(cx - 1 + i, 0, w - 1);
+            const float ww = wy[j] * wx[i];
+            const std::uint8_t* p = row + xx * 3;
+            acc.x += ww * static_cast<float>(p[0]);
+            acc.y += ww * static_cast<float>(p[1]);
+            acc.z += ww * static_cast<float>(p[2]);
+        }
+    }
+    return acc;
+}
+
+__device__ inline std::uint8_t ak_clamp_u8(float v) {
+    return static_cast<std::uint8_t>(rintf(fminf(fmaxf(v, 0.0f), 255.0f)));
+}
+
+// Sobel luminance gradient -> edge-aware directional deblur: sharpen only
+// along the gradient direction (across the edge), only where the gradient
+// magnitude says there is an edge. Flat areas are copied untouched.
+__global__ void anime4k_sharpen_kernel(const std::uint8_t* __restrict__ src,
+                                       int w, int h, float strength,
+                                       std::uint8_t* __restrict__ dst) {
+    const std::size_t numel = static_cast<std::size_t>(w) * h;
+    const std::size_t step = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x +
+                               threadIdx.x;
+         idx < numel; idx += step) {
+        const int x = static_cast<int>(idx % static_cast<std::size_t>(w));
+        const int y = static_cast<int>(idx / static_cast<std::size_t>(w));
+        std::uint8_t* out = dst + idx * 3;
+        const std::uint8_t* ctr = src + idx * 3;
+        const float l00 = ak_luma_at(src, w, h, x - 1, y - 1);
+        const float l01 = ak_luma_at(src, w, h, x, y - 1);
+        const float l02 = ak_luma_at(src, w, h, x + 1, y - 1);
+        const float l10 = ak_luma_at(src, w, h, x - 1, y);
+        const float l12 = ak_luma_at(src, w, h, x + 1, y);
+        const float l20 = ak_luma_at(src, w, h, x - 1, y + 1);
+        const float l21 = ak_luma_at(src, w, h, x, y + 1);
+        const float l22 = ak_luma_at(src, w, h, x + 1, y + 1);
+        const float gx = (l02 + 2.0f * l12 + l22) - (l00 + 2.0f * l10 + l20);
+        const float gy = (l20 + 2.0f * l21 + l22) - (l00 + 2.0f * l01 + l02);
+        const float mag = sqrtf(gx * gx + gy * gy);
+        // Sobel step-edge response tops out at 4*255; normalize to [0,1].
+        const float edge = ak_smoothstep(0.03f, 0.30f, mag * (1.0f / 1020.0f));
+        if (strength <= 0.0f || edge <= 0.0f || mag < 1e-4f) {
+            out[0] = ctr[0];
+            out[1] = ctr[1];
+            out[2] = ctr[2];
+            continue;
+        }
+        const float dx = gx / mag, dy = gy / mag;
+        const float3 pp = ak_sample_bilinear_bgr(src, w, h,
+                                                 static_cast<float>(x) + dx,
+                                                 static_cast<float>(y) + dy);
+        const float3 pm = ak_sample_bilinear_bgr(src, w, h,
+                                                 static_cast<float>(x) - dx,
+                                                 static_cast<float>(y) - dy);
+        const float alpha = strength * edge * 1.25f;
+        const float c0 = static_cast<float>(ctr[0]);
+        const float c1 = static_cast<float>(ctr[1]);
+        const float c2 = static_cast<float>(ctr[2]);
+        out[0] = ak_clamp_u8(c0 + alpha * (2.0f * c0 - pp.x - pm.x));
+        out[1] = ak_clamp_u8(c1 + alpha * (2.0f * c1 - pp.y - pm.y));
+        out[2] = ak_clamp_u8(c2 + alpha * (2.0f * c2 - pp.z - pm.z));
+    }
+}
+
+// 2x Catmull-Rom bicubic upscale (BGR8 -> BGR8 at 2w x 2h).
+__global__ void anime4k_upscale2x_kernel(const std::uint8_t* __restrict__ src,
+                                         int w, int h,
+                                         std::uint8_t* __restrict__ dst) {
+    const int ow = w * 2, oh = h * 2;
+    const std::size_t numel = static_cast<std::size_t>(ow) * oh;
+    const std::size_t step = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x +
+                               threadIdx.x;
+         idx < numel; idx += step) {
+        const int ox = static_cast<int>(idx % static_cast<std::size_t>(ow));
+        const int oy = static_cast<int>(idx / static_cast<std::size_t>(ow));
+        const float fx = (static_cast<float>(ox) + 0.5f) * 0.5f - 0.5f;
+        const float fy = (static_cast<float>(oy) + 0.5f) * 0.5f - 0.5f;
+        const float3 c = ak_sample_bicubic_bgr(src, w, h, fx, fy);
+        std::uint8_t* out = dst + idx * 3;
+        out[0] = ak_clamp_u8(c.x);
+        out[1] = ak_clamp_u8(c.y);
+        out[2] = ak_clamp_u8(c.z);
+    }
+}
+
+void ak_launch_sharpen(const std::uint8_t* src, int w, int h, float strength,
+                       std::uint8_t* dst, cudaStream_t stream) {
+    const std::size_t numel = static_cast<std::size_t>(w) * h;
+    anime4k_sharpen_kernel<<<blocks_for(numel), 256, 0, stream>>>(
+        src, w, h, strength, dst);
+}
+
+void ak_launch_upscale2x(const std::uint8_t* src, int w, int h,
+                         std::uint8_t* dst, cudaStream_t stream) {
+    const std::size_t numel = static_cast<std::size_t>(w * 2) * (h * 2);
+    anime4k_upscale2x_kernel<<<blocks_for(numel), 256, 0, stream>>>(src, w, h,
+                                                                    dst);
+}
+
+}  // namespace
+
+Anime4kOutput anime4k_finish_u8(const std::uint8_t* src_bgr, int w, int h,
+                                float strength, int upscale_factor,
+                                GpuArena& arena, cudaStream_t stream) {
+    Anime4kOutput result{src_bgr, w, h};
+    if (src_bgr == nullptr || w <= 0 || h <= 0) return result;
+    strength = fminf(fmaxf(strength, 0.0f), 1.0f);
+    const int upscale = upscale_factor >= 2 ? 2 : 1;
+    if (strength <= 0.0f && upscale == 1) return result;
+
+    if (upscale == 2) {
+        const int ow = w * 2, oh = h * 2;
+        const std::size_t out_bytes =
+            static_cast<std::size_t>(ow) * oh * 3;
+        std::uint8_t* tmp = nullptr;
+        try {
+            tmp = reinterpret_cast<std::uint8_t*>(arena.alloc_bytes(out_bytes));
+        } catch (...) {
+            return result;  // no room: degrade to the un-upscaled finish
+        }
+        ak_launch_upscale2x(src_bgr, w, h, tmp, stream);
+        result = Anime4kOutput{tmp, ow, oh};
+        if (strength <= 0.0f) return result;
+        try {
+            auto* dst =
+                reinterpret_cast<std::uint8_t*>(arena.alloc_bytes(out_bytes));
+            ak_launch_sharpen(tmp, ow, oh, strength, dst, stream);
+            return Anime4kOutput{dst, ow, oh};
+        } catch (...) {
+            return result;  // upscaled but unsharpened beats failing
+        }
+    }
+
+    const std::size_t in_bytes = static_cast<std::size_t>(w) * h * 3;
+    std::uint8_t* dst = nullptr;
+    try {
+        dst = reinterpret_cast<std::uint8_t*>(arena.alloc_bytes(in_bytes));
+    } catch (...) {
+        return result;
+    }
+    ak_launch_sharpen(src_bgr, w, h, strength, dst, stream);
+    return Anime4kOutput{dst, w, h};
+}
+
 }  // namespace manga

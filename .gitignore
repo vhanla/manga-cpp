@@ -10,3 +10,4 @@ training/__pycache__/
 __pycache__/
 *.tmp
 weights/cudnn_algo_cache.bin
+weights/*.pth

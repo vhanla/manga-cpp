@@ -60,26 +60,39 @@ def main() -> None:
     print(f"smoke workdir: {work}")
 
     semantic = "--semantic" in sys.argv
+    adv = "--adv" in sys.argv
+    fast = semantic or adv
     train_cmd = [
         py, str(TRAINING / "train.py"),
         "--data-dir", str(data_dir),
         "--out-dir", str(work / "ckpt"),
-        "--crop-size", "256" if semantic else "128",
+        "--crop-size", "256" if fast else "128",
         "--batch-size", "2",
         "--grad-accum", "2",
-        "--max-steps", "3" if semantic else "10",
+        "--max-steps", "3" if fast else "10",
         # 8 imgs / batch2 / accum2 = 2 steps/epoch (5 epochs -> 10 steps;
         # semantic variant stops at 3 steps for a fast VRAM/loss check)
-        "--epochs", "2" if semantic else "5",
-        "--val-every", "3" if semantic else "5",
-        "--save-every", "3" if semantic else "10",
+        "--epochs", "2" if fast else "5",
+        "--val-every", "3" if fast else "5",
+        "--save-every", "3" if fast else "10",
         "--num-workers", "0",
     ]
     if semantic:
         train_cmd += ["--semantic-weight", "0.15"]
+    if adv:
+        train_cmd += ["--adv-weight", "0.05"]
     train_out = run_cmd(train_cmd, cwd=TRAINING)
     if semantic and "loss_dino=" not in train_out:
         raise SystemExit("semantic smoke: loss_dino missing from training log")
+    if adv:
+        if "loss_g_adv=" not in train_out or "loss_d=" not in train_out:
+            raise SystemExit("adv smoke: loss_g_adv/loss_d missing from training log")
+        import torch
+
+        ckpt = torch.load(work / "ckpt" / "last.pth", map_location="cpu")
+        assert "discriminator" in ckpt and "disc_optimizer" in ckpt, (
+            "adv smoke: checkpoint missing discriminator keys")
+        print("adv checkpoint keys ok: discriminator + disc_optimizer present")
     peak_line = [ln for ln in train_out.splitlines() if "peak_vram_mb=" in ln]
     print("peak VRAM:", peak_line[-1] if peak_line else "n/a")
 
@@ -101,7 +114,8 @@ def main() -> None:
         cwd=REPO_ROOT,
     )
     assert out_png.exists() and out_png.stat().st_size > 0, "engine produced no output"
-    print(f"SMOKE OK{' (semantic)' if semantic else ''}: peak_vram=[{peak_line[-1] if peak_line else '?'}] "
+    variants = (" (semantic)" if semantic else "") + (" (adv)" if adv else "")
+    print(f"SMOKE OK{variants}: peak_vram=[{peak_line[-1] if peak_line else '?'}] "
           f"tuned={tuned_bin} cpp_out={out_png} ({out_png.stat().st_size} bytes)")
 
 

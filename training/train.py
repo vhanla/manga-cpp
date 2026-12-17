@@ -25,6 +25,11 @@ sys.path.insert(0, str(REPO_ROOT / "ref" / "manga-colorization-v2"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from dataset import MangaDataset, synthesize_batch_gpu  # noqa: E402
+from discriminator import (  # noqa: E402
+    PatchDiscriminator,
+    hinge_discriminator_loss,
+    hinge_generator_loss,
+)
 from losses import GeneratorLoss  # noqa: E402
 from networks.models import Generator  # noqa: E402
 
@@ -33,10 +38,15 @@ def load_generator(weights_path: Path, device: torch.device):
     """Loads weights; also returns resume info from our own checkpoints
     ({"model": sd, "step": n, "optimizer": opt_state}) when present."""
     state = torch.load(weights_path, map_location="cpu")
-    resume = {"step": 0, "optimizer": None}
+    resume = {"step": 0, "optimizer": None, "discriminator": None,
+              "disc_optimizer": None}
     if isinstance(state, dict) and "model" in state:
         resume["step"] = int(state.get("step", 0) or 0)
         resume["optimizer"] = state.get("optimizer")
+        # Present only in adversarial checkpoints; old checkpoints (and
+        # export_to_cpp.py, which reads only "model") are unaffected.
+        resume["discriminator"] = state.get("discriminator")
+        resume["disc_optimizer"] = state.get("disc_optimizer")
         state = state["model"]
     elif isinstance(state, dict) and "state_dict" in state:
         state = state["state_dict"]
@@ -45,13 +55,20 @@ def load_generator(weights_path: Path, device: torch.device):
     return model.to(device), resume
 
 
-def save_checkpoint(model: Generator, path: Path, step: int, optimizer=None) -> None:
+def save_checkpoint(model: Generator, path: Path, step: int, optimizer=None,
+                    discriminator=None, disc_optimizer=None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"model": model.state_dict(), "step": step}
     if optimizer is not None:
         # ~180 MB of AdamW moments for the trainable subset; weights alone
         # are ~128 MB, so a full checkpoint lands around 250-350 MB.
         payload["optimizer"] = optimizer.state_dict()
+    if discriminator is not None:
+        # Adversarial checkpoints only: absent when --adv-weight == 0, so
+        # standard checkpoints stay byte-compatible in structure.
+        payload["discriminator"] = discriminator.state_dict()
+        if disc_optimizer is not None:
+            payload["disc_optimizer"] = disc_optimizer.state_dict()
     torch.save(payload, path)
 
 
@@ -92,6 +109,10 @@ def main() -> None:
     parser.add_argument("--perceptual-weight", type=float, default=0.1)
     parser.add_argument("--semantic-weight", type=float, default=0.0,
                         help="DINOv2 ViT-S/14 semantic loss weight (0 = off)")
+    parser.add_argument("--adv-weight", type=float, default=0.0,
+                        help="PatchGAN adversarial weight (0 = off, exact legacy behavior)")
+    parser.add_argument("--disc-lr", type=float, default=1e-4,
+                        help="discriminator AdamW learning rate (only with --adv-weight > 0)")
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--no-gpu-synth", action="store_true",
                         help="disable GPU batch synthesis (CPU dataset path)")
@@ -169,6 +190,39 @@ def main() -> None:
         semantic_weight=args.semantic_weight,
     ).to(device)
 
+    # Adversarial supervision is strictly opt-in: at --adv-weight 0.0 the
+    # discriminator and its optimizer are never instantiated, so the
+    # legacy run (VRAM, logs, checkpoints) is preserved exactly.
+    discriminator = None
+    disc_optimizer = None
+    if args.adv_weight > 0.0:
+        discriminator = PatchDiscriminator().to(device)
+        discriminator.train()
+        disc_optimizer = torch.optim.AdamW(
+            discriminator.parameters(), lr=args.disc_lr, weight_decay=0.0)
+        if resume_info.get("discriminator") is not None:
+            try:
+                discriminator.load_state_dict(resume_info["discriminator"])
+                print("resumed discriminator state from checkpoint")
+            except Exception as exc:
+                print(f"discriminator state not restored ({exc}); fresh discriminator")
+                discriminator = PatchDiscriminator().to(device)
+                discriminator.train()
+                disc_optimizer = torch.optim.AdamW(
+                    discriminator.parameters(), lr=args.disc_lr, weight_decay=0.0)
+        if resume_info.get("disc_optimizer") is not None:
+            try:
+                disc_optimizer.load_state_dict(resume_info["disc_optimizer"])
+                print("resumed discriminator optimizer state from checkpoint")
+            except Exception as exc:
+                print(f"discriminator optimizer state not restored ({exc}); "
+                      "starting a fresh discriminator optimizer")
+                disc_optimizer = torch.optim.AdamW(
+                    discriminator.parameters(), lr=args.disc_lr, weight_decay=0.0)
+        print(f"discriminator: PatchGAN adv_weight={args.adv_weight} "
+              f"disc_lr={args.disc_lr} params="
+              f"{sum(p.numel() for p in discriminator.parameters()) / 1e6:.2f}M")
+
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     model.train()
@@ -191,6 +245,12 @@ def main() -> None:
                                     enabled=device.type == "cuda"):
                 pred, _guide = model(inp)
                 loss, parts = loss_fn(pred, tgt)
+                if discriminator is not None:
+                    fake_pred = discriminator(
+                        torch.cat([inp[:, 0:1], pred], dim=1))
+                    adv_raw = hinge_generator_loss(fake_pred)
+                    parts["loss_g_adv"] = float(adv_raw.detach())
+                    loss = loss + args.adv_weight * adv_raw
             scaler.scale(loss / args.grad_accum).backward()
             micro += 1
             if micro % args.grad_accum != 0:
@@ -198,6 +258,19 @@ def main() -> None:
             scaler.step(optimizer)
             scaler.update()
             optimizer.zero_grad(set_to_none=True)
+            if discriminator is not None:
+                disc_optimizer.zero_grad(set_to_none=True)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16,
+                                        enabled=device.type == "cuda"):
+                    real_pred = discriminator(
+                        torch.cat([inp[:, 0:1], tgt], dim=1))
+                    fake_pred_d = discriminator(
+                        torch.cat([inp[:, 0:1], pred.detach()], dim=1))
+                    loss_d = hinge_discriminator_loss(real_pred, fake_pred_d)
+                scaler.scale(loss_d).backward()
+                scaler.step(disc_optimizer)
+                scaler.update()
+                parts["loss_d"] = float(loss_d.detach())
             step += 1
             msg = " ".join(f"{k}={v:.4f}" for k, v in parts.items())
             vram = (torch.cuda.max_memory_allocated() / 1e6 if device.type == "cuda"
@@ -206,8 +279,10 @@ def main() -> None:
                   f"peak_vram_mb={vram:.0f} elapsed={time.time() - start:.0f}s",
                   flush=True)
             if args.save_every > 0 and step % args.save_every == 0:
-                save_checkpoint(model, out_dir / f"checkpoint_step{step}.pth", step, optimizer)
-                save_checkpoint(model, out_dir / "last.pth", step, optimizer)
+                save_checkpoint(model, out_dir / f"checkpoint_step{step}.pth", step,
+                                optimizer, discriminator, disc_optimizer)
+                save_checkpoint(model, out_dir / "last.pth", step, optimizer,
+                                discriminator, disc_optimizer)
             if args.val_every > 0 and step % args.val_every == 0:
                 if gpu_synth:
                     val_gt = next(iter(val_loader)).to(device)
@@ -220,7 +295,8 @@ def main() -> None:
                 done = True
                 break
 
-    save_checkpoint(model, out_dir / "last.pth", step, optimizer)
+    save_checkpoint(model, out_dir / "last.pth", step, optimizer,
+                    discriminator, disc_optimizer)
     if device.type == "cuda":
         print(f"peak_vram_mb={torch.cuda.max_memory_allocated() / 1e6:.0f}")
     print(f"done: {step} optimizer steps -> {out_dir / 'last.pth'}")

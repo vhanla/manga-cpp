@@ -31,6 +31,13 @@ bool encode_bgr_to_file(const std::filesystem::path& path, const std::uint8_t* b
 
 bool has_supported_image_extension(const std::filesystem::path& path);
 
+// Generic in-memory decode (same grayscale semantics as
+// decode_gray_from_memory; ext_hint may be empty to sniff magic bytes).
+bool decode_image_from_memory(const std::uint8_t* data, std::size_t size,
+                              const std::string& ext_hint, std::uint8_t* dst,
+                              std::size_t dst_capacity, int& out_w, int& out_h,
+                              std::string& error);
+
 // Decode from an in-memory image (clipboard/drag payloads). ext_hint is
 // ".png"/".jpg"/".webp" (dot optional) or empty to sniff the magic bytes.
 bool decode_gray_from_memory(const std::uint8_t* data, std::size_t size,

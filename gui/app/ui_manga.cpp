@@ -308,6 +308,11 @@ void manga_draw(Arena* frame_arena, UIContext* ctx, UiState& st) {
         if (slider_row("Ink strength", st.ink_strength, 0.0f, 1.0f)) st.post_changed = true;
         if (slider_row("Color hold", st.color_hold, 0.0f, 1.0f)) st.post_changed = true;
         if (slider_row("Vibrance", st.vibrance, -0.5f, 0.5f)) st.post_changed = true;
+        if (slider_row("Anime4K sharpen", st.anime4k_strength, 0.0f, 1.0f))
+            st.post_changed = true;
+        if (ui_checkbox(frame_arena, ctx, px, y, "2x upscale", &st.upscale2x, &theme))
+            st.post_changed = true;
+        y += 24.0f;
         ui_text(frame_arena, ctx, px, y, "Post only - no inference re-run.",
                 theme.text_dim, 11.0f);
         y += 20.0f;
@@ -328,7 +333,9 @@ void manga_draw(Arena* frame_arena, UIContext* ctx, UiState& st) {
     } else {
         const float avail_w = std::max(10.0f, canvas.w - 32.0f);
         const float avail_h = std::max(10.0f, canvas.h - 32.0f);
-        const float fit = std::min(avail_w / st.img_w, avail_h / st.img_h);
+        const float fit = st.fit_mode == 1
+                              ? avail_w / st.img_w
+                              : std::min(avail_w / st.img_w, avail_h / st.img_h);
         const float scale = fit * st.zoom;
         const float iw = st.img_w * scale, ih = st.img_h * scale;
         const float cx = canvas.x + canvas.w * 0.5f + st.pan_x;
@@ -347,9 +354,14 @@ void manga_draw(Arena* frame_arena, UIContext* ctx, UiState& st) {
         const auto pick_color_at = [&](int ix, int iy) {
             ix = std::clamp(ix, 0, st.img_w - 1);
             iy = std::clamp(iy, 0, st.img_h - 1);
-            if (st.has_result && !st.result.rgba.empty()) {
+            if (st.has_result && !st.result.rgba.empty() && st.result.w > 0 &&
+                st.result.h > 0) {
+                const int rx = std::clamp(ix * st.result.w / st.img_w, 0,
+                                          st.result.w - 1);
+                const int ry = std::clamp(iy * st.result.h / st.img_h, 0,
+                                          st.result.h - 1);
                 const std::size_t o =
-                    (static_cast<std::size_t>(iy) * st.img_w + ix) * 4;
+                    (static_cast<std::size_t>(ry) * st.result.w + rx) * 4;
                 set_brush_color(st, st.result.rgba[o + 0], st.result.rgba[o + 1],
                                 st.result.rgba[o + 2]);
             } else {
@@ -555,6 +567,55 @@ void manga_draw(Arena* frame_arena, UIContext* ctx, UiState& st) {
     ui_rect(frame_arena, ctx, Rect{0, sh - status_h, sw, status_h}, theme.bg_header, 0.0f);
     ui_text(frame_arena, ctx, 12.0f, sh - status_h + 7.0f, st.status.c_str(),
             st.status_is_error ? theme.danger : theme.text_muted, 13.0f);
+    // Reader navigation (comic book sources only): |< < [page slider] > >|
+    // plus RTL toggle and Fit Page/Width cycle.
+    if (st.book && st.book->page_count() > 0) {
+        const int total = static_cast<int>(st.book->page_count());
+        const float bw = 34.0f, gap = 6.0f, bh = status_h - 6.0f;
+        const float by = sh - status_h + 3.0f;
+        float cx = sw * 0.5f - 285.0f;
+        const auto nav_button = [&](const char* label, int target) {
+            if (ui_button_raw(frame_arena, ctx, Rect{cx, by, bw, bh}, label,
+                              theme.bg_control, theme.radius_sm)) {
+                st.nav_target = target;
+            }
+            cx += bw + gap;
+        };
+        nav_button("|<", 0);
+        nav_button("<", st.page_index + (st.reading_rtl ? 1 : -1));
+        char* page_label = static_cast<char*>(frame_arena->alloc(64));
+        if (page_label != nullptr) {
+            std::snprintf(page_label, 64, "%d / %d", st.page_index + 1, total);
+            ui_text(frame_arena, ctx, cx, by + 5.0f, page_label, theme.text_muted, 13.0f);
+        }
+        cx += 86.0f;
+        {
+            float pf = static_cast<float>(st.page_index + 1);
+            if (ui_slider(frame_arena, ctx, Rect{cx, by + 3.0f, 150.0f, 16.0f}, &pf, 1.0f,
+                          static_cast<float>(total), &theme,
+                          ui_hash_str("page_slider")) &&
+                !ctx->mouse_left_down) {
+                st.nav_target = static_cast<int>(std::lround(pf)) - 1;
+            }
+            cx += 150.0f + gap;
+        }
+        nav_button(">", st.page_index + (st.reading_rtl ? -1 : 1));
+        nav_button(">|", total - 1);
+        if (ui_button_raw(frame_arena, ctx, Rect{cx, by, 52.0f, bh},
+                          st.reading_rtl ? "RTL" : "LTR",
+                          st.reading_rtl ? theme.accent : theme.bg_control,
+                          theme.radius_sm)) {
+            st.reading_rtl = !st.reading_rtl;
+        }
+        cx += 52.0f + gap;
+        if (ui_button_raw(frame_arena, ctx, Rect{cx, by, 86.0f, bh},
+                          st.fit_mode == 1 ? "Fit Width" : "Fit Page",
+                          theme.bg_control, theme.radius_sm)) {
+            st.fit_mode = st.fit_mode == 0 ? 1 : 0;
+            st.zoom = 1.0f;
+            st.pan_x = st.pan_y = 0.0f;
+        }
+    }
     {
         char* metrics = static_cast<char*>(frame_arena->alloc(256));
         const char* model_name = "-";
@@ -566,8 +627,9 @@ void manga_draw(Arena* frame_arena, UIContext* ctx, UiState& st) {
             std::snprintf(metrics, 256, "%dx%d | zoom %.0f%% | infer %.0f ms | post %.1f ms | %s",
                           st.img_w, st.img_h, st.zoom * 100.0f, st.inference_ms, st.post_ms,
                           model_name);
-            ui_text_right(frame_arena, ctx, Rect{sw - 520.0f, sh - status_h + 7.0f, 508.0f, 16.0f},
-                          metrics, theme.text_muted, 13.0f);
+            ui_text_right(frame_arena, ctx, Rect{sw - 360.0f, sh - status_h + 7.0f, 348.0f, 16.0f},
+                          ui_text_ellipsized(frame_arena, metrics, 13.0f, 0, 340.0f),
+                          theme.text_muted, 13.0f);
         }
     }
     // (busy state is shown by the canvas badge above, not duplicated here)

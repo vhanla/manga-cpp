@@ -26,7 +26,9 @@ public:
     // (levels before pack_input, professional LAB finish after inference).
     // Pre ranges: black_point [0,0.4], white_point [0.6,1], gamma [0.5,2].
     // Post ranges: lab_intensity/ink_strength/color_hold [0,1], vibrance
-    // [-0.5,0.5]. Values are clamped defensively by the engine.
+    // [-0.5,0.5], anime4k_strength [0,1] (0 = off, the default behavior),
+    // upscale_factor 1 or 2 (output buffers are sized dynamically from the
+    // source dimensions, never a fixed cap). Values are clamped by the engine.
     struct ColorizeParams {
         float black_point = 0.0f;
         float white_point = 1.0f;
@@ -35,6 +37,8 @@ public:
         float ink_strength = 0.0f;
         float color_hold = 0.0f;
         float vibrance = 0.0f;
+        float anime4k_strength = 0.0f;  // directional Sobel sharpen (0 = off)
+        int upscale_factor = 1;         // 1 or 2 (final 2x bicubic + sharpen)
     };
 
     struct Options {

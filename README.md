@@ -154,11 +154,17 @@ path can be corrected or browsed, packed size and LAB intensity adjusted,
 and the result applied without restarting. Settings persist to
 ~/.config/manga_colorizer/gui.ini (XDG_CONFIG_HOME honoured).
 
+Comic archives (.cbz/.cbr/.zip/.rar/.7z) and image folders open as books (drag and drop, Ctrl+O, or --input in the GUI/CLI): pages are extracted in memory through libarchive, navigated with arrows/PageUp/PageDown/Home/End (or the status-bar reader controls, with RTL/LTR toggle and Fit Page/Width), and the next two pages are pre-colorized in the background into an LRU cache (5 pages) for instant page turns. Per-page hints persist under <stem>.hints/page_NNN.json. The CLI processes a whole archive directly with --input chapter.cbz --output-dir out/.
+
 ## Training
 
 Offline fine-tuning (dataset synthesis with manga degradation + color
 hints, anti-washout losses, BF16 training under 2.5 GB VRAM, direct export
-to the format above) lives in `training/`. See `training/README.md`.
+to the format above) lives in `training/`. See `training/README.md`. For
+the conceptual guide in Spanish — how the model learns (Reader + Painter,
+its three loss teachers), the two-phase training strategy, dataset
+preparation for modern vs. classic comics, and the real-time print finish —
+see [WIKI.md](WIKI.md).
 
 ## Reference material (`ref/`)
 

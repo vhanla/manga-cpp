@@ -4,6 +4,7 @@
 // by the entry point; inference runs on the worker thread in main.cpp and
 // publishes results through MangaEngine::Image snapshots.
 
+#include "archive_reader.hpp"
 #include "core/arena.hpp"
 #include "core/types.hpp"
 #include "manga_engine.hpp"
@@ -11,8 +12,23 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
+
+// One cached colorized page (LRU, max 5) keyed by page + the exact
+// parameter/hint snapshot that produced it.
+struct PageCacheEntry {
+    int page = -1;
+    int size_index = 1;
+    float pre_black = 0.0f, pre_white = 1.0f, pre_gamma = 1.0f;
+    float lab_intensity = 1.0f, ink_strength = 0.0f, color_hold = 0.0f,
+        vibrance = 0.0f;
+    float anime4k_strength = 0.0f;
+    int upscale_factor = 1;
+    std::vector<manga::MangaEngine::Hint> hints;
+    manga::MangaEngine::Image image;
+};
 
 struct UiState {
     // Current page (grayscale source held on the CPU).
@@ -51,6 +67,8 @@ struct UiState {
     // Post-processing finish (GPU, reapplied on the cached raw output).
     float lab_intensity = 1.0f;
     float ink_strength = 0.0f, color_hold = 0.0f, vibrance = 0.0f;
+    float anime4k_strength = 0.0f;  // Anime4K directional sharpen (0 = off)
+    bool upscale2x = false;         // 2x bicubic upscale finish
     int size_index = 1;  // {384, 576, 768, 1024}
     bool inference_busy = false;
     uint64_t generation = 0;
@@ -87,6 +105,15 @@ struct UiState {
     char weights_buf[1024] = {};
     bool settings_open_requested = false, settings_apply_requested = false,
         settings_browse_requested = false;
+
+    // Comic reader state (archive/folder source, null for single images).
+    std::shared_ptr<manga::ComicBook> book;
+    int page_index = -1;
+    std::vector<PageCacheEntry> page_cache;  // MRU first, max 5
+    uint64_t nav_generation = 0;
+    int nav_target = -1;  // set by reader controls, consumed by the loop
+    bool reading_rtl = false;
+    int fit_mode = 0;  // 0 = Fit Page, 1 = Fit Width
 
     std::string status = "Open an image (Ctrl+O, drag & drop, or Ctrl+V)";
 };

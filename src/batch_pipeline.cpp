@@ -59,6 +59,8 @@ struct BatchPipeline::Slot {
     std::uint8_t* pinned_in = nullptr;
     std::uint8_t* pinned_out = nullptr;
     int in_w = 0, in_h = 0;
+    int out_w = 0, out_h = 0;
+    std::size_t pinned_out_cap = 0;
     std::filesystem::path src;
     std::filesystem::path dst;
     cudaEvent_t ev_transfer_done = nullptr;
@@ -77,6 +79,7 @@ BatchPipeline::BatchPipeline(Colorizer& colorizer, GpuArena& arena, BatchConfig 
         Slot& slot = slots_[i];
         CUDA_CHECK(cudaMallocHost(&slot.pinned_in, kSlotInBytes));
         CUDA_CHECK(cudaMallocHost(&slot.pinned_out, kSlotOutBytes));
+        slot.pinned_out_cap = kSlotOutBytes;
         CUDA_CHECK(cudaEventCreateWithFlags(&slot.ev_transfer_done, 0));
         CUDA_CHECK(cudaEventCreateWithFlags(&slot.ev_compute_done, 0));
         CUDA_CHECK(cudaEventCreateWithFlags(&slot.ev_done, 0));
@@ -224,7 +227,7 @@ BatchResult BatchPipeline::run() {
                     const auto t0 = std::chrono::steady_clock::now();
                     std::string error;
                     const bool ok = encode_bgr_to_file(slot.dst, slot.pinned_out,
-                                                       slot.in_w, slot.in_h,
+                                                       slot.out_w, slot.out_h,
                                                        config_.format,
                                                        config_.jpeg_quality, error);
                     sum_encode_ms.fetch_add(ms_since(t0));
@@ -278,10 +281,25 @@ BatchResult BatchPipeline::run() {
                     reinterpret_cast<std::uint8_t*>(arena_.alloc_bytes(in_bytes * 3));
                 lab_fuse_highres_u8(fwd.color, gray_dev, slot.in_h, slot.in_w, out_dev,
                                     LabFuseParams{}, stream_compute_);
+                const Anime4kOutput fin = anime4k_finish_u8(
+                    out_dev, slot.in_w, slot.in_h, config_.anime4k_strength,
+                    config_.upscale_factor, arena_, stream_compute_);
+                slot.out_w = fin.w;
+                slot.out_h = fin.h;
+                const std::size_t out_bytes =
+                    static_cast<std::size_t>(fin.w) * fin.h * 3;
+                if (out_bytes > slot.pinned_out_cap) {
+                    // Slot is owned by the GPU dispatcher here (encode
+                    // workers only touch other slots): grow its pinned
+                    // output to the upscaled size exactly once per size.
+                    cudaFreeHost(slot.pinned_out);
+                    CUDA_CHECK(cudaMallocHost(&slot.pinned_out, out_bytes));
+                    slot.pinned_out_cap = out_bytes;
+                }
                 CUDA_CHECK(cudaEventRecord(slot.ev_gpu_end, stream_compute_));
                 CUDA_CHECK(cudaEventRecord(slot.ev_compute_done, stream_compute_));
                 CUDA_CHECK(cudaStreamWaitEvent(stream_transfer_, slot.ev_compute_done));
-                CUDA_CHECK(cudaMemcpyAsync(slot.pinned_out, out_dev, in_bytes * 3,
+                CUDA_CHECK(cudaMemcpyAsync(slot.pinned_out, fin.data, out_bytes,
                                            cudaMemcpyDeviceToHost, stream_transfer_));
                 CUDA_CHECK(cudaEventRecord(slot.ev_done, stream_transfer_));
                 arena_.rewind(session);
