@@ -82,6 +82,14 @@ Defaults are tuned for a 4 GB GTX 1650:
   batch 2 - still well under the 4 GB of the GTX 1650. The exported
   `weights/*.bin` keeps exactly the same architecture and the same
   runtime speed in `libmanga_core`; only the training objective changes.
+- Data pipeline: decode + crop run on the uint8 tensor
+  (torchvision.io/libjpeg-turbo with PIL fallback for WebP), and when CUDA
+  is available the B/W degradation + hints are synthesized on GPU per
+  batch (synthesize_batch_gpu, same distributions; --no-gpu-synth forces
+  the CPU path). DataLoader workers use persistent workers with prefetch
+  4. Note the training step time stays compute-bound at batch 2
+  (~9 s/step at crop 256 locally); the win is CPU worker load, which
+  matters on 2-vCPU Colab runtimes.
 - Checkpoints: `checkpoints/checkpoint_step{N}.pth` every `--save-every`
   steps plus `last.pth`; validation grid `val_step{N}.png`
   (input_bw | hints | pred | ground_truth) every `--val-every` steps.

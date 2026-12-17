@@ -24,20 +24,25 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "ref" / "manga-colorization-v2"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from dataset import MangaDataset  # noqa: E402
+from dataset import MangaDataset, synthesize_batch_gpu  # noqa: E402
 from losses import GeneratorLoss  # noqa: E402
 from networks.models import Generator  # noqa: E402
 
 
-def load_generator(weights_path: Path, device: torch.device) -> Generator:
+def load_generator(weights_path: Path, device: torch.device):
+    """Loads weights; also returns resume info from our own checkpoints
+    ({"model": sd, "step": n, "optimizer": opt_state}) when present."""
     state = torch.load(weights_path, map_location="cpu")
+    resume = {"step": 0, "optimizer": None}
     if isinstance(state, dict) and "model" in state:
-        state = state["model"]  # our checkpoints: {"model": sd, "step": n}
+        resume["step"] = int(state.get("step", 0) or 0)
+        resume["optimizer"] = state.get("optimizer")
+        state = state["model"]
     elif isinstance(state, dict) and "state_dict" in state:
         state = state["state_dict"]
     model = Generator()
     model.load_state_dict(state, strict=True)
-    return model.to(device)
+    return model.to(device), resume
 
 
 def save_checkpoint(model: Generator, path: Path, step: int, optimizer=None) -> None:
@@ -50,10 +55,9 @@ def save_checkpoint(model: Generator, path: Path, step: int, optimizer=None) -> 
     torch.save(payload, path)
 
 
-def save_validation_grid(model, loader, device, path: Path) -> None:
+def save_validation_grid(model, inp, tgt, device, path: Path) -> None:
     model.eval()
     with torch.no_grad():
-        inp, tgt = next(iter(loader))
         inp, tgt = inp.to(device), tgt.to(device)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
             pred, _ = model(inp)
@@ -89,6 +93,8 @@ def main() -> None:
     parser.add_argument("--semantic-weight", type=float, default=0.0,
                         help="DINOv2 ViT-S/14 semantic loss weight (0 = off)")
     parser.add_argument("--num-workers", type=int, default=2)
+    parser.add_argument("--no-gpu-synth", action="store_true",
+                        help="disable GPU batch synthesis (CPU dataset path)")
     parser.add_argument("--save-every", type=int, default=200)
     parser.add_argument("--val-every", type=int, default=50)
     parser.add_argument("--seed", type=int, default=0)
@@ -98,10 +104,15 @@ def main() -> None:
     random.seed(args.seed)
     np.random.seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    gpu_synth = device.type == "cuda" and not args.no_gpu_synth
+    synth_generator = (
+        torch.Generator(device=device).manual_seed(args.seed) if gpu_synth else None
+    )
     print(f"device={device} crop={args.crop_size} batch={args.batch_size} "
-          f"accum={args.grad_accum} lr={args.lr}")
+          f"accum={args.grad_accum} lr={args.lr} gpu_synth={gpu_synth}")
 
-    dataset = MangaDataset(args.data_dir, crop_size=args.crop_size)
+    dataset = MangaDataset(args.data_dir, crop_size=args.crop_size,
+                           gpu_synthesis=gpu_synth)
     generator = torch.Generator().manual_seed(args.seed)
     loader = DataLoader(
         dataset,
@@ -111,13 +122,15 @@ def main() -> None:
         drop_last=True,
         pin_memory=device.type == "cuda",
         generator=generator,
+        persistent_workers=args.num_workers > 0,
+        prefetch_factor=4 if args.num_workers > 0 else None,
     )
     val_loader = DataLoader(
         dataset, batch_size=1, shuffle=False, num_workers=0,
         pin_memory=device.type == "cuda",
     )
 
-    model = load_generator(Path(args.weights), device)
+    model, resume_info = load_generator(Path(args.weights), device)
     trainable = []
     for name, param in model.named_parameters():
         frozen = name.startswith("deconv_for_decoder.") or (
@@ -131,6 +144,20 @@ def main() -> None:
           f"(encoder frozen={not args.unfreeze_encoder})")
 
     optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=1e-4)
+    resumed_step = int(resume_info.get("step", 0) or 0)
+    if resume_info.get("optimizer") is not None:
+        try:
+            # Exact resume only when the trainable set matches the one the
+            # checkpoint was saved with (e.g. same --unfreeze-encoder flag);
+            # a changed set raises here and we start a fresh optimizer.
+            optimizer.load_state_dict(resume_info["optimizer"])
+            print(f"resumed optimizer state from checkpoint at step {resumed_step}")
+        except Exception as exc:
+            print(f"optimizer state not restored ({exc}); "
+                  "starting a fresh optimizer")
+            optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=1e-4)
+    if resumed_step:
+        print(f"resuming step numbering at step {resumed_step}")
     # BF16 autocast (not FP16): on TU116 (no Tensor Cores) FP16 conv kernels
     # accumulate in FP16 and the tunnel entry convs (Cin*9 up to 10368 terms)
     # overflow to inf -> NaN. BF16 keeps the FP32 exponent range; the scaler
@@ -146,15 +173,20 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     model.train()
     optimizer.zero_grad(set_to_none=True)
-    step = 0
+    step = resumed_step
     micro = 0
     done = False
     start = time.time()
     for _epoch in range(args.epochs):
         if done:
             break
-        for inp, tgt in loader:
-            inp, tgt = inp.to(device, non_blocking=True), tgt.to(device, non_blocking=True)
+        for batch in loader:
+            if gpu_synth:
+                tgt = batch.to(device, non_blocking=True)
+                inp = synthesize_batch_gpu(tgt, generator=synth_generator)
+            else:
+                inp, tgt = batch
+                inp, tgt = inp.to(device, non_blocking=True), tgt.to(device, non_blocking=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16,
                                     enabled=device.type == "cuda"):
                 pred, _guide = model(inp)
@@ -177,7 +209,12 @@ def main() -> None:
                 save_checkpoint(model, out_dir / f"checkpoint_step{step}.pth", step, optimizer)
                 save_checkpoint(model, out_dir / "last.pth", step, optimizer)
             if args.val_every > 0 and step % args.val_every == 0:
-                save_validation_grid(model, val_loader, device,
+                if gpu_synth:
+                    val_gt = next(iter(val_loader)).to(device)
+                    val_inp = synthesize_batch_gpu(val_gt, generator=synth_generator)
+                else:
+                    val_inp, val_gt = next(iter(val_loader))
+                save_validation_grid(model, val_inp, val_gt, device,
                                      out_dir / f"val_step{step}.png")
             if args.max_steps > 0 and step >= args.max_steps:
                 done = True

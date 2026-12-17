@@ -1,12 +1,12 @@
 build/
 .venv/
 ref/venv-root/
+ref/networks/generator.zip
+ref/net_rgb.pth
 training/.venv/
 training/checkpoints/
+training/data/
 training/__pycache__/
 __pycache__/
 *.tmp
-weights/cudnn_algo_cache.bin.tmpweights/cudnn_algo_cache.bin
-ref/networks/generator.zip
-ref/net_rgb.pth
-training/data/
+weights/cudnn_algo_cache.bin
