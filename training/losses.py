@@ -1,4 +1,4 @@
-"""Anti-washout losses: RGB L1 + VGG perceptual (FP16, frozen) + chrominance."""
+"""Anti-washout losses: RGB L1 + VGG perceptual (BF16, frozen) + chrominance."""
 
 from __future__ import annotations
 
@@ -8,7 +8,13 @@ import torch.nn.functional as F
 
 
 class PerceptualLoss(nn.Module):
-    """VGG16 features (relu1_2/2_2/3_3) in FP16, eval + no_grad (VRAM-cheap)."""
+    """VGG16 features (relu1_2/2_2/3_3), frozen, BF16 autocast on CUDA.
+
+    Only the target branch runs under no_grad. The prediction branch keeps
+    its graph so gradients flow through the frozen VGG into the generator;
+    wrapping both branches in no_grad (the previous behavior) made this
+    term a logged metric with exactly zero gradient.
+    """
 
     def __init__(self, layer_indices=(3, 8, 15)) -> None:
         super().__init__()
@@ -24,7 +30,15 @@ class PerceptualLoss(nn.Module):
 
             torch.manual_seed(0)
             net = vgg16(weights=None)
-        self.features = net.features.eval()
+        # Truncate after the deepest layer actually read (relu3_3 = index
+        # 15): blocks 4-5 never contributed to the loss, they only cost
+        # forward time and activation memory.
+        self.features = net.features[: max(self.layer_indices) + 1].eval()
+        # In-place ReLUs mutate tensors autograd may still need now that
+        # the prediction branch carries a graph.
+        for module in self.features.modules():
+            if isinstance(module, nn.ReLU):
+                module.inplace = False
         for param in self.features.parameters():
             param.requires_grad_(False)
         self.register_buffer(
@@ -35,18 +49,21 @@ class PerceptualLoss(nn.Module):
         )
 
     def _feats(self, x: torch.Tensor) -> list[torch.Tensor]:
-        x = (x.float() * 0.5 + 0.5 - self.mean) / self.std
-        feats = []
-        for i, module in enumerate(self.features):
-            x = module(x)
-            if i in self.layer_indices:
-                feats.append(x)
-        return feats
+        with torch.amp.autocast(
+            "cuda", dtype=torch.bfloat16, enabled=x.is_cuda
+        ):
+            x = (x.float() * 0.5 + 0.5 - self.mean) / self.std
+            feats = []
+            for i, module in enumerate(self.features):
+                x = module(x)
+                if i in self.layer_indices:
+                    feats.append(x.float())
+            return feats
 
     def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         with torch.no_grad():
-            pred_feats = self._feats(pred)
             target_feats = self._feats(target)
+        pred_feats = self._feats(pred)
         loss = pred.new_zeros(())
         for pf, tf in zip(pred_feats, target_feats):
             loss = loss + F.l1_loss(pf.float(), tf.float())
@@ -82,7 +99,7 @@ class DinoSemanticLoss(nn.Module):
     """Frozen DINOv2 ViT-S/14 semantic loss (opt-in via --semantic-weight).
 
     Features come from the last 4 transformer blocks; the loss combines
-    cosine distance and L1 on spatial patch embeddings. The backbone is
+    L1 and a small cosine term on L2-normalized spatial patch embeddings. The backbone is
     frozen and evaluated under BF16 autocast; only the target branch runs
     under no_grad, so gradients still flow into the generator through the
     prediction branch. Inputs are resized to a patch-14 multiple
@@ -137,8 +154,18 @@ class DinoSemanticLoss(nn.Module):
         pred_feats = self._features(prep(pred))
         loss = pred.new_zeros(())
         for pf, tf in zip(pred_feats, target_feats):
-            cos = F.cosine_similarity(pf.float(), tf.float(), dim=-1).mean()
-            loss = loss + (1.0 - cos) + F.l1_loss(pf.float(), tf.float())
+            # L2-normalize each patch embedding before comparing. Raw
+            # DINOv2 embeddings have norms in the tens, so an L1 on them
+            # (plus an unscaled cosine term) produced gradients hundreds
+            # of times larger than the pixel L1 and swamped every other
+            # loss term at any usable semantic weight. On unit vectors
+            # the L1 carries the direction matching; the cosine term is
+            # kept small because its gradient otherwise dominates the
+            # normalized L1 by more than ten to one.
+            pf = F.normalize(pf.float(), dim=-1)
+            tf = F.normalize(tf.float(), dim=-1)
+            cos = F.cosine_similarity(pf, tf, dim=-1).mean()
+            loss = loss + F.l1_loss(pf, tf) + 0.05 * (1.0 - cos)
         return loss / max(1, len(pred_feats))
 
 
