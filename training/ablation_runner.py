@@ -141,7 +141,7 @@ def main():
     ap.add_argument("--best-perceptual", type=float, default=0.03)
     ap.add_argument("--best-semantic", type=float, default=0.15)
     ap.add_argument("--repo-url", default="https://github.com/vhanla/manga-cpp.git")
-    ap.add_argument("--commit", default="b8d1701")
+    ap.add_argument("--commit", default="7791d5a")
     ap.add_argument("--repo-dir", default="/content/manga-cpp")
     ap.add_argument("--data-dir", default="/content/work/dataset")
     ap.add_argument("--drive-archive", default="/content/drive/MyDrive/manga_dataset.tar")
