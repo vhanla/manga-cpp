@@ -27,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from dataset import MangaDataset, synthesize_batch_gpu  # noqa: E402
 from discriminator import (  # noqa: E402
     PatchDiscriminator,
+    build_discriminator_input,
     hinge_discriminator_loss,
     hinge_generator_loss,
 )
@@ -200,9 +201,11 @@ def main() -> None:
         discriminator.train()
         disc_optimizer = torch.optim.AdamW(
             discriminator.parameters(), lr=args.disc_lr, weight_decay=0.0)
+        disc_restored = False
         if resume_info.get("discriminator") is not None:
             try:
                 discriminator.load_state_dict(resume_info["discriminator"])
+                disc_restored = True
                 print("resumed discriminator state from checkpoint")
             except Exception as exc:
                 print(f"discriminator state not restored ({exc}); fresh discriminator")
@@ -210,7 +213,7 @@ def main() -> None:
                 discriminator.train()
                 disc_optimizer = torch.optim.AdamW(
                     discriminator.parameters(), lr=args.disc_lr, weight_decay=0.0)
-        if resume_info.get("disc_optimizer") is not None:
+        if disc_restored and resume_info.get("disc_optimizer") is not None:
             try:
                 disc_optimizer.load_state_dict(resume_info["disc_optimizer"])
                 print("resumed discriminator optimizer state from checkpoint")
@@ -227,6 +230,9 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     model.train()
     optimizer.zero_grad(set_to_none=True)
+    if disc_optimizer is not None:
+        disc_optimizer.zero_grad(set_to_none=True)
+    disc_loss_sum = 0.0
     step = resumed_step
     micro = 0
     done = False
@@ -247,11 +253,21 @@ def main() -> None:
                 loss, parts = loss_fn(pred, tgt)
                 if discriminator is not None:
                     fake_pred = discriminator(
-                        torch.cat([inp[:, 0:1], pred], dim=1))
+                        build_discriminator_input(inp, pred))
                     adv_raw = hinge_generator_loss(fake_pred)
                     parts["loss_g_adv"] = float(adv_raw.detach())
                     loss = loss + args.adv_weight * adv_raw
             scaler.scale(loss / args.grad_accum).backward()
+            if discriminator is not None:
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16,
+                                        enabled=device.type == "cuda"):
+                    real_pred = discriminator(
+                        build_discriminator_input(inp, tgt))
+                    fake_pred_d = discriminator(
+                        build_discriminator_input(inp, pred.detach()))
+                    loss_d = hinge_discriminator_loss(real_pred, fake_pred_d)
+                scaler.scale(loss_d / args.grad_accum).backward()
+                disc_loss_sum += float(loss_d.detach())
             micro += 1
             if micro % args.grad_accum != 0:
                 continue
@@ -259,18 +275,11 @@ def main() -> None:
             scaler.update()
             optimizer.zero_grad(set_to_none=True)
             if discriminator is not None:
-                disc_optimizer.zero_grad(set_to_none=True)
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16,
-                                        enabled=device.type == "cuda"):
-                    real_pred = discriminator(
-                        torch.cat([inp[:, 0:1], tgt], dim=1))
-                    fake_pred_d = discriminator(
-                        torch.cat([inp[:, 0:1], pred.detach()], dim=1))
-                    loss_d = hinge_discriminator_loss(real_pred, fake_pred_d)
-                scaler.scale(loss_d).backward()
                 scaler.step(disc_optimizer)
                 scaler.update()
-                parts["loss_d"] = float(loss_d.detach())
+                disc_optimizer.zero_grad(set_to_none=True)
+                parts["loss_d"] = disc_loss_sum / args.grad_accum
+                disc_loss_sum = 0.0
             step += 1
             msg = " ".join(f"{k}={v:.4f}" for k, v in parts.items())
             vram = (torch.cuda.max_memory_allocated() / 1e6 if device.type == "cuda"
