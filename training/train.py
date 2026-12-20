@@ -107,10 +107,10 @@ def main() -> None:
     parser.add_argument("--max-steps", type=int, default=0, help="0 = run all epochs")
     parser.add_argument("--unfreeze-encoder", action="store_true")
     parser.add_argument("--no-perceptual", action="store_true")
-    parser.add_argument("--perceptual-weight", type=float, default=0.1)
-    parser.add_argument("--semantic-weight", type=float, default=0.0,
+    parser.add_argument("--perceptual-weight", type=float, default=0.01)
+    parser.add_argument("--semantic-weight", type=float, default=0.3,
                         help="DINOv2 ViT-S/14 semantic loss weight (0 = off)")
-    parser.add_argument("--adv-weight", type=float, default=0.0,
+    parser.add_argument("--adv-weight", type=float, default=0.02,
                         help="PatchGAN adversarial weight (0 = off, exact legacy behavior)")
     parser.add_argument("--disc-lr", type=float, default=1e-4,
                         help="discriminator AdamW learning rate (only with --adv-weight > 0)")

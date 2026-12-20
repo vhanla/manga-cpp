@@ -89,9 +89,9 @@ congelados de `training/losses.py`:
 
 Notas prácticas:
 
-- **Pesos por defecto:** `L1 = 1.0`, perceptual `0.1`, crominancia `0.5`.
-  DINOv2 está **apagado por defecto** (`--semantic-weight 0.0`): ni se
-  descarga ni existe el modelo. Para activarlo, `--semantic-weight 0.15`
+- **Pesos por defecto:** `L1 = 1.0`, perceptual `0.01`, crominancia `0.5`.
+  DINOv2 viene **activado por defecto** (`--semantic-weight 0.3`,
+  ganador de la ablación); con `0.0` ni se descarga ni existe el modelo
   (así corre el notebook `training/colab_train_dinov2manga.ipynb`). Los
   tres profesores son congelados: nunca aprenden, solo juzgan.
 - **Por qué el acabado usa LAB y la pérdida usa CbCr:** son dos espacios
@@ -115,7 +115,7 @@ Notas prácticas:
   coherentes con las líneas (ideal en cómic clásico). Solo existe durante
   el entrenamiento: en el checkpoint viaja junto al modelo únicamente si
   está activo, y `export_to_cpp.py` lo ignora. Peso típico de arranque:
-  `0.05`; vigila el equilibrio `loss_d` / `loss_g_adv` en el log — si
+  `0.02`; vigila el equilibrio `loss_d` / `loss_g_adv` en el log — si
   `loss_d` se desploma a ~0, baja `--disc-lr` o el peso adversarial.
 
 ### 1.3 El truco de entrenamiento: auto-supervisión alineada al píxel

@@ -245,7 +245,8 @@ if you remove it):
 
 ## Limitations
 
-- No denoiser port and no interactive hint editor; hints are CLI points.
+- No denoiser port. Hints are placed interactively in the GUI brush
+  or as CLI points.
 - Packed input never upscales: pages are resized to at most `--size`
   (default 576) long side, rounded to a multiple of 32; full resolution is
   restored by the LAB fusion stage.

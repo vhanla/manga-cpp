@@ -11,6 +11,10 @@ truth. The Linux packaging scripts emit filenames that include this version.
 
 ### Added
 
+- Fine-tuned weights from the three-stage ablation (perceptual 0.01,
+  semantic 0.3, adversarial 0.02), trained to step 1000 and selected by
+  visual inspection; training defaults now match that configuration.
+
 - One-click `Sober remaster preset` in Enhancements: applies the existing
   paper/DoG pre stages plus ink, Anime4K, moderated saturation/vibrance and
   OkLch pastel revival tuned to tame garish model colors toward sober,

@@ -47,33 +47,32 @@ continues with randomly initialized VGG features and prints a warning.
 
 - **L1** on RGB.
 - **Perceptual**: VGG16 features at relu1_2 / relu2_2 / relu3_3. The VGG is
-  `eval()`, frozen and run under `no_grad` inside autocast, so its cost is
-  transient activation memory only.
+  `eval()`, frozen (target branch under `no_grad`, prediction branch
+  differentiable) and run inside autocast.
 - **Chrominance**: L1 on Cb/Cr (luminance separated out) plus the
   difference of per-image mean saturation (max-min RGB). This pair targets
   the washed-out/sepia cast of the original weights.
-- Combined defaults: `l1=1.0`, `perceptual=0.1`, `chroma=0.5`
+- Combined defaults: `l1=1.0`, `perceptual=0.01`, `chroma=0.5`
   (`--perceptual-weight` adjusts, `--no-perceptual` disables VGG).
 - **Semantic (optional)**: DINOv2 ViT-S/14 features from the last 4
   transformer blocks (patch-14 inputs at 224x224, or 252x252 for larger
-  crops), combined cosine-distance + L1 on patch embeddings, logged as
-  `loss_dino`. Only instantiated when `--semantic-weight > 0`; at the
-  default `0.0` nothing is downloaded and training is unchanged.
+  crops), L1 on L2-normalized patch embeddings plus 0.05 x cosine distance, logged as
+  `loss_dino`. Only instantiated when `--semantic-weight > 0` (default `0.3`, the
+  ablation winner); at `0.0` nothing is downloaded.
 - **Adversarial (optional PatchGAN)**: a conditioned N-layer PatchGAN
   discriminator (`training/discriminator.py`, spectral-normalized convs +
-  LeakyReLU(0.2), receiving `concat([bw_ch0, rgb], dim=1)`) with hinge
+  LeakyReLU(0.2), receiving 8 channels: grayscale, hint RGB, hint mask and the judged RGB) with hinge
   losses counteracts the L1 "regression to the mean" (washed-out sepia on
   hint-less objects) by judging whether each 70x70 patch looks like a real
   colorization coherent with the line art. It is the "art director" of the
   teachers above: it does not know your palette, it only punishes patches
   no human palette would produce. Logged as `loss_g_adv` (generator side,
-  weighted by `--adv-weight`) and `loss_d` (discriminator side). Strictly
-  opt-in: at the default `--adv-weight 0.0` the discriminator and its
+  weighted by `--adv-weight`) and `loss_d` (discriminator side). At the default `--adv-weight 0.02` (ablation winner); at `0.0` the discriminator and its
   optimizer are never instantiated (identical VRAM and logs). The
   discriminator step runs once per full G optimizer step, respecting
   `--grad-accum`, under BF16 autocast; `discriminator`/`disc_optimizer`
   are saved in checkpoints only when active and ignored by
-  `export_to_cpp.py`. Typical starting point: `--adv-weight 0.05`;
+  `export_to_cpp.py`. Typical starting point: `--adv-weight 0.02`;
   watch the balance — if `loss_d` collapses to ~0 the discriminator is
   winning outright (lower `--disc-lr` or the adv weight).
 
@@ -94,7 +93,7 @@ Defaults are tuned for a 4 GB GTX 1650:
   pass-through (`enabled=False`).
 - Measured peak VRAM (`torch.cuda.max_memory_allocated`):
   crop 128 / batch 2: **735 MB**; crop 256 / batch 2 / accum 4: **1227 MB**.
-  With `--semantic-weight 0.15` (frozen DINOv2 ViT-S/14, ~84 MB of
+  With `--semantic-weight 0.3` (frozen DINOv2 ViT-S/14, ~84 MB of
   weights, BF16 features) expect roughly **1.6-1.9 GB** at crop 256 /
   batch 2 - still well under the 4 GB of the GTX 1650. The exported
   `weights/*.bin` keeps exactly the same architecture and the same
@@ -250,7 +249,7 @@ estos mismos módulos sin duplicar código:
 2. **Datos**: descarga streaming (`fetch_hf_dataset.py`, p. ej. 3000
    imágenes) o `OWN_DATA_DIR` apuntando a una carpeta propia en Drive.
 3. **Entrenamiento T4**: `--crop-size 320 --batch-size 8 --grad-accum 2
-   --semantic-weight 0.15` (más el comentario de la variante
+   --semantic-weight 0.3` (más el comentario de la variante
    `--unfreeze-encoder` para la fase final), con checkpoints en Drive si
    se montó.
 4. **Validación y exportación**: muestra el último `val_step*.png` en el
@@ -305,12 +304,12 @@ Generates a synthetic mini-dataset, runs 10 optimizer steps, exports, and
 runs the real C++ binary with the fine-tuned weights. Expect
 `SMOKE OK` with a peak-VRAM line (~0.7 GB at crop 128). Variant:
 `uv run python smoke_test.py --semantic` runs 3 steps at crop 256 /
-batch 2 with `--semantic-weight 0.15`, asserts a finite `loss_dino` in
+batch 2 with `--semantic-weight 0.3`, asserts a finite `loss_dino` in
 the log, and likewise exports and verifies with the C++ binary
 (recommended for classic comics and complex scenes; first run downloads
 DINOv2 into the torch hub cache). Variant: `--adv` (optionally combined
 with `--semantic`) runs 3 steps at crop 256 / batch 2 with
-`--adv-weight 0.05`, asserts `loss_g_adv`/`loss_d` in the log and the
+`--adv-weight 0.02`, asserts `loss_g_adv`/`loss_d` in the log and the
 discriminator keys in the checkpoint, then exports and verifies with the
 C++ binary like the standard smoke.
 
