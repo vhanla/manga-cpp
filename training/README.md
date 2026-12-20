@@ -18,6 +18,60 @@ The first perceptual-loss instantiation downloads the VGG16 ImageNet
 weights (~0.5 GB) into the torch cache; if the download fails, training
 continues with randomly initialized VGG features and prints a warning.
 
+## Entrenar desde cero con tu propio dataset
+
+Los tres parches de training (VGG con gradiente, PatchGAN que ve los
+hints, normalizacion DINOv2) ya estan en `main`: no hay que aplicar
+ningun parche a mano. Los defaults de `train.py` son la configuracion
+ganadora de la ablacion (perceptual 0.01, semantico 0.3, adversarial
+0.02), elegida por inspeccion visual de paneles, no solo por metricas.
+
+### Ruta A: CLI local (GPU propia)
+
+1. Prepara una carpeta con paginas a color (`.jpg/.jpeg/.png/.webp`,
+   recursivo). El dataset sintetiza el gris y los hints al vuelo.
+2. Instala el entorno: `cd training && uv sync`.
+3. Entrena (ejemplo 1000 pasos, crop 256):
+
+   ```sh
+   uv run python train.py --data-dir /ruta/a/tu/dataset        --out-dir checkpoints/mi_modelo --max-steps 1000        --crop-size 256 --batch-size 2 --grad-accum 4
+   ```
+
+   En una T4 de Colab caben `--batch-size 24 --grad-accum 1`.
+4. `--max-steps` es absoluto, no adicional: si reanudas desde un
+   `last.pth` en el paso 400 y quieres 300 mas, pide `--max-steps 700`.
+   La reanudacion es automatica si `--weights` apunta a ese checkpoint.
+5. Juzga por los paneles `val_step*.png` (gris, hints, prediccion,
+   original) y en el visor con las mismas paginas: el `l1` premia el
+   sepia seguro, asi que el ojo manda sobre el log.
+6. Exporta y prueba:
+
+   ```sh
+   uv run python export_to_cpp.py --checkpoint checkpoints/mi_modelo/last.pth        --output ../weights/mi_modelo.bin --ref ../ref/networks/generator.zip
+   ../build/manga_gui --weights ../weights/mi_modelo.bin
+   ```
+
+### Ruta B: Colab gratuito (sin GPU local)
+
+Usa `training/ablation_runner.py` (o el notebook fino
+`colab_ablacion_manga.ipynb`): clona el repo en el commit fijado,
+extrae tu dataset desde Drive, entrena por bloques reanudables y
+exporta el ganador. Para entrenar directo con la config ganadora sin
+repetir la ablacion, corre la rama `adv_0.02` de la etapa 3 con
+`--best-perceptual 0.01 --best-semantic 0.3` y los pasos que quieras;
+para re-ajustar pesos a otro dataset, corre las tres etapas y elige
+mirando paneles primero y metricas despues.
+
+### Salud del entrenamiento
+
+- `loss_dino` ~0.02 confirma la normalizacion DINOv2 activa.
+- `loss_d` estable entre ~1.2 y ~1.9 con `loss_g_adv` mayormente
+  positiva pequena es sano; `loss_g_adv` negativa sostenida con
+  `loss_d` ~1.9 significa que el generador engana al discriminador
+  y paga en fidelidad (piel azulada): baja `--adv-weight`.
+- Guarda checkpoints cada 50 pasos (`--save-every`) si la sesion
+  puede cortarse; repetir el mismo comando reanuda donde quedo.
+
 ## What it does
 
 | File | Role |
