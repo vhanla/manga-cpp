@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <map>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
@@ -18,12 +19,48 @@ namespace manga {
 namespace {
 
 constexpr std::size_t kWorkspaceBytes = 128ull * 1024 * 1024;
-constexpr std::size_t kActivationBudget = 1536ull * 1024 * 1024;
+// Peak arena above the persistent weights for the largest packed size
+// (1024) is ~1.1 GiB; 1.15 GiB leaves headroom while freeing ~384 MiB of
+// VRAM for the GUI's display textures (4 GB GTX 1650 with a desktop session).
+constexpr std::size_t kActivationBudget = 1152ull * 1024 * 1024;
+
+bool dir_is_writable(const std::filesystem::path& dir) {
+    if (dir.empty()) return false;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec)) return false;
+    return ::access(dir.c_str(), W_OK | X_OK) == 0;
+}
+
+std::filesystem::path user_cache_dir() {
+    const char* xdg = std::getenv("XDG_CACHE_HOME");
+    std::filesystem::path base;
+    if (xdg != nullptr && *xdg != '\0') {
+        base = xdg;
+    } else {
+        const char* home = std::getenv("HOME");
+        base = (home != nullptr && *home != '\0')
+                   ? std::filesystem::path(home) / ".cache"
+                   : std::filesystem::path(".cache");
+    }
+    return base / "manga-colorizer";
+}
 
 std::filesystem::path cache_path_for_weights(const std::filesystem::path& weights) {
     std::filesystem::path parent = weights.parent_path();
-    return parent.empty() ? std::filesystem::path("cudnn_algo_cache.bin")
-                           : parent / "cudnn_algo_cache.bin";
+    if (parent.empty()) parent = ".";
+    if (dir_is_writable(parent)) return parent / "cudnn_algo_cache.bin";
+    const std::filesystem::path user_dir = user_cache_dir();
+    std::error_code ec;
+    std::filesystem::create_directories(user_dir, ec);
+    const std::filesystem::path user_cache = user_dir / "cudnn_algo_cache.bin";
+    const std::filesystem::path shipped_cache = parent / "cudnn_algo_cache.bin";
+    if (!std::filesystem::exists(user_cache, ec) &&
+        std::filesystem::exists(shipped_cache, ec)) {
+        std::filesystem::copy_file(shipped_cache, user_cache,
+                                   std::filesystem::copy_options::overwrite_existing,
+                                   ec);
+    }
+    return user_cache;
 }
 
 std::uint8_t luma601(int r, int g, int b) {
@@ -41,27 +78,79 @@ struct MangaEngine::Impl {
     MangaEngine::Options options;  // last-used (max_long_side/with_guide rebuild the colorizer)
     GpuArena::Checkpoint after_weights_mark_{0};  // cudnn workspace/scratch live above this
     std::mutex mutex;
-    // Cached raw network output + preprocessed gray for reapply_post.
-    __half* cache_raw = nullptr;
-    std::uint8_t* cache_gray = nullptr;
-    std::size_t cache_raw_cap = 0, cache_gray_cap = 0;
-    int cached_orig_w = 0, cached_orig_h = 0, cached_low_w = 0, cached_low_h = 0;
-    bool has_cache = false;
+    // Cached raw network outputs + preprocessed grays for reapply_post,
+    // keyed by caller token (multi-slot LRU): colorizing a prefetched
+    // neighbour page no longer evicts the displayed page's entry.
+    struct CacheSlot {
+        __half* raw = nullptr;
+        std::uint8_t* gray = nullptr;
+        std::size_t raw_cap = 0, gray_cap = 0;
+        int orig_w = 0, orig_h = 0, low_w = 0, low_h = 0;
+    };
+    static constexpr std::size_t kMaxCacheSlots = 6;
+    std::map<std::uint64_t, CacheSlot> cache_slots_;
+    std::vector<std::uint64_t> cache_lru_;  // front = most recently used
+    std::uint64_t current_token_ = 0;
+    bool has_current_ = false;
+    // Persistent device RGBA buffer for interop display (DeviceImage).
+    std::uint8_t* interop_rgba = nullptr;
+    std::size_t interop_rgba_cap = 0;
+    void ensure_interop_rgba(std::size_t bytes) {
+        if (bytes > interop_rgba_cap) {
+            if (interop_rgba != nullptr) cudaFree(interop_rgba);
+            CUDA_CHECK(cudaMalloc(&interop_rgba, bytes));
+            interop_rgba_cap = bytes;
+        }
+    }
 
     ~Impl() {
-        if (cache_raw != nullptr) cudaFree(cache_raw);
-        if (cache_gray != nullptr) cudaFree(cache_gray);
+        clear_cache();
+        if (interop_rgba != nullptr) cudaFree(interop_rgba);
     }
-    void ensure_cache(std::size_t raw_bytes, std::size_t gray_bytes) {
-        if (raw_bytes > cache_raw_cap) {
-            if (cache_raw != nullptr) cudaFree(cache_raw);
-            CUDA_CHECK(cudaMalloc(&cache_raw, raw_bytes));
-            cache_raw_cap = raw_bytes;
+    void clear_cache() {
+        for (auto& [token, slot] : cache_slots_) {
+            (void)token;
+            if (slot.raw != nullptr) cudaFree(slot.raw);
+            if (slot.gray != nullptr) cudaFree(slot.gray);
         }
-        if (gray_bytes > cache_gray_cap) {
-            if (cache_gray != nullptr) cudaFree(cache_gray);
-            CUDA_CHECK(cudaMalloc(&cache_gray, gray_bytes));
-            cache_gray_cap = gray_bytes;
+        cache_slots_.clear();
+        cache_lru_.clear();
+        current_token_ = 0;
+        has_current_ = false;
+    }
+    void touch_slot(std::uint64_t token) {
+        cache_lru_.erase(std::remove(cache_lru_.begin(), cache_lru_.end(), token),
+                         cache_lru_.end());
+        cache_lru_.insert(cache_lru_.begin(), token);
+    }
+    CacheSlot& slot_for(std::uint64_t token) {
+        auto& slot = cache_slots_[token];
+        touch_slot(token);
+        return slot;
+    }
+    void evict_cache_slots() {
+        while (cache_slots_.size() > kMaxCacheSlots && !cache_lru_.empty()) {
+            const std::uint64_t victim = cache_lru_.back();
+            cache_lru_.pop_back();
+            auto it = cache_slots_.find(victim);
+            if (it != cache_slots_.end()) {
+                if (it->second.raw != nullptr) cudaFree(it->second.raw);
+                if (it->second.gray != nullptr) cudaFree(it->second.gray);
+                cache_slots_.erase(it);
+            }
+        }
+    }
+    static void ensure_slot_cache(CacheSlot& slot, std::size_t raw_bytes,
+                                  std::size_t gray_bytes) {
+        if (raw_bytes > slot.raw_cap) {
+            if (slot.raw != nullptr) cudaFree(slot.raw);
+            CUDA_CHECK(cudaMalloc(&slot.raw, raw_bytes));
+            slot.raw_cap = raw_bytes;
+        }
+        if (gray_bytes > slot.gray_cap) {
+            if (slot.gray != nullptr) cudaFree(slot.gray);
+            CUDA_CHECK(cudaMalloc(&slot.gray, gray_bytes));
+            slot.gray_cap = gray_bytes;
         }
     }
 
@@ -75,18 +164,23 @@ struct MangaEngine::Impl {
     }
 
     bool load_locked(const std::filesystem::path& path, std::string* error) {
-        // Drop every GPU-linked object before resetting the arena bump.
-        colorizer.reset();
-        cudnn.reset();
-        weights.reset();
-        const std::size_t needed =
-            weights_arena_bytes(path) + kWorkspaceBytes + kActivationBudget;
-        if (needed > arena.capacity()) {
-            arena = GpuArena(needed);  // movable; old block freed here
-        } else {
-            arena.reset();
-        }
+        // Everything (including reading the file and sizing the arena) is
+        // inside try/catch: a bad/unreadable/incompatible .bin must return
+        // an error, never throw out of the worker thread or leave the
+        // engine half-reset.
         try {
+            clear_cache();  // cached raw outputs belonged to the old weights
+            // Drop every GPU-linked object before resetting the arena bump.
+            colorizer.reset();
+            cudnn.reset();
+            weights.reset();
+            const std::size_t needed =
+                weights_arena_bytes(path) + kWorkspaceBytes + kActivationBudget;
+            if (needed > arena.capacity()) {
+                arena = GpuArena(needed);  // movable; old block freed here
+            } else {
+                arena.reset();
+            }
             weights = std::make_unique<WeightStore>();
             weights->load(path, arena);
             after_weights_mark_ = arena.mark();
@@ -96,15 +190,20 @@ struct MangaEngine::Impl {
             color_opts.max_long_side = options.max_long_side;
             color_opts.with_guide = options.with_guide;
             colorizer = std::make_unique<Colorizer>(*weights, arena, *cudnn, color_opts);
+            weights_path = path;
+            return true;
         } catch (const std::exception& e) {
             if (error != nullptr) *error = e.what();
-            colorizer.reset();
-            cudnn.reset();
-            weights.reset();
-            return false;
+        } catch (...) {
+            if (error != nullptr) *error = "unknown error while loading weights";
         }
-        weights_path = path;
-        return true;
+        colorizer.reset();
+        cudnn.reset();
+        weights.reset();
+        // Forget the old path so the next job always retries a load instead
+        // of skipping it and calling colorize with a null colorizer.
+        weights_path.clear();
+        return false;
     }
 
     void ensure_colorizer_options(const MangaEngine::Options& wanted) {
@@ -118,15 +217,25 @@ struct MangaEngine::Impl {
             // arena offsets. Winners persist in the on-disk algo cache,
             // so rebuilding the context costs no re-benchmarking for
             // known shapes.
-            colorizer.reset();
-            cudnn.reset();
-            arena.rewind(after_weights_mark_);
-            cudnn = std::make_unique<CudnnContext>(
-                arena, kWorkspaceBytes, cache_path_for_weights(weights_path), false);
-            ColorizeOptions color_opts;
-            color_opts.max_long_side = options.max_long_side;
-            color_opts.with_guide = options.with_guide;
-            colorizer = std::make_unique<Colorizer>(*weights, arena, *cudnn, color_opts);
+            try {
+                colorizer.reset();
+                cudnn.reset();
+                arena.rewind(after_weights_mark_);
+                cudnn = std::make_unique<CudnnContext>(
+                    arena, kWorkspaceBytes, cache_path_for_weights(weights_path),
+                    false);
+                ColorizeOptions color_opts;
+                color_opts.max_long_side = options.max_long_side;
+                color_opts.with_guide = options.with_guide;
+                colorizer = std::make_unique<Colorizer>(*weights, arena, *cudnn,
+                                                        color_opts);
+            } catch (...) {
+                // Leave the engine recoverable: the next job reloads weights.
+                colorizer.reset();
+                cudnn.reset();
+                weights_path.clear();
+                throw;
+            }
         }
     }
 };
@@ -152,14 +261,25 @@ bool MangaEngine::load_weights(const std::filesystem::path& path, std::string* e
 MangaEngine::Image MangaEngine::colorize_gray(const std::uint8_t* gray, int w, int h,
                                               std::span<const Hint> hints,
                                               const Options& options,
-                                              std::string* error) {
+                                              std::string* error,
+                                              std::uint64_t cache_token,
+                                              DeviceImage* device_out) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     Image result;
-    if (gray == nullptr || w <= 0 || h <= 0 || impl_->colorizer == nullptr) {
-        if (error != nullptr) *error = "engine not loaded or bad image";
+    if (gray == nullptr || w <= 0 || h <= 0) {
+        if (error != nullptr) *error = "bad image";
         return result;
     }
-    impl_->ensure_colorizer_options(options);
+    if (impl_->colorizer == nullptr) {
+        if (error != nullptr) *error = "model not loaded";
+        return result;
+    }
+    try {
+        impl_->ensure_colorizer_options(options);
+    } catch (const std::exception& e) {
+        if (error != nullptr) *error = e.what();
+        return result;
+    }
     const auto session = impl_->arena.mark();
     try {
         const ColorizeParams& pp = options.params;
@@ -169,7 +289,10 @@ MangaEngine::Image MangaEngine::colorize_gray(const std::uint8_t* gray, int w, i
         const LabFuseParams post{std::clamp(pp.lab_intensity, 0.0f, 1.0f),
                                  std::clamp(pp.ink_strength, 0.0f, 1.0f),
                                  std::clamp(pp.color_hold, 0.0f, 1.0f),
-                                 std::clamp(pp.vibrance, -0.5f, 0.5f)};
+                                 std::clamp(pp.vibrance, -0.5f, 0.5f),
+                                 std::clamp(pp.brightness, -0.5f, 0.5f),
+                                 std::clamp(pp.contrast, 0.5f, 1.5f),
+                                 std::clamp(pp.pastel_revive, 0.0f, 1.0f)};
         const std::size_t in_bytes = static_cast<std::size_t>(w) * h;
         auto* gray_dev =
             reinterpret_cast<std::uint8_t*>(impl_->arena.alloc_bytes(in_bytes));
@@ -180,12 +303,34 @@ MangaEngine::Image MangaEngine::colorize_gray(const std::uint8_t* gray, int w, i
         // absolute addresses (see Colorizer::prepare).
         std::uint8_t* gray_pre =
             reinterpret_cast<std::uint8_t*>(impl_->arena.alloc_bytes(in_bytes));
+        // DoG scratch: always reserved so the arena layout in front of the
+        // captured graph never depends on whether the cleanup is enabled.
+        std::uint8_t* dog_tmp =
+            reinterpret_cast<std::uint8_t*>(impl_->arena.alloc_bytes(in_bytes));
+        // Sauvola grid scratch (16 px cells): always reserved with the
+        // other pre buffers so arena layout never depends on the toggles.
+        const std::size_t grid_cells =
+            static_cast<std::size_t>((w + 15) / 16) * ((h + 15) / 16);
+        float* sauvola_mean = reinterpret_cast<float*>(
+            impl_->arena.alloc_bytes(grid_cells * sizeof(float)));
+        float* sauvola_std = reinterpret_cast<float*>(
+            impl_->arena.alloc_bytes(grid_cells * sizeof(float)));
         if (black_point > 0.0f || white_point < 1.0f || gamma != 1.0f) {
             levels_adjust_u8(gray_dev, gray_pre, static_cast<int>(in_bytes),
                              black_point, white_point, gamma, 0);
         } else {
             CUDA_CHECK(cudaMemcpy(gray_pre, gray_dev, in_bytes,
                                   cudaMemcpyDeviceToDevice));
+        }
+        const float paper_clean = std::clamp(pp.paper_clean, 0.0f, 1.0f);
+        if (paper_clean > 0.0f) {
+            sauvola_clean_u8(gray_pre, sauvola_mean, sauvola_std, gray_pre, w, h,
+                             paper_clean, 0);
+        }
+        const float dog_clean = std::clamp(pp.dog_clean, 0.0f, 1.0f);
+        if (dog_clean > 0.0f) {
+            // gray_dev is free scratch now (levels already consumed it).
+            dog_lineart_u8(gray_pre, dog_tmp, gray_dev, gray_pre, w, h, dog_clean, 0);
         }
 
         std::vector<ColorHint> color_hints;
@@ -208,23 +353,61 @@ MangaEngine::Image MangaEngine::colorize_gray(const std::uint8_t* gray, int w, i
         lab_fuse_highres_u8(fwd.color, gray_pre, h, w, out_dev, post, 0);
         // Cache raw output + preprocessed gray for reapply_post (post-only
         // slider moves then cost a LAB pass, not a forward pass).
-        impl_->ensure_cache(fwd.color.bytes(), in_bytes);
-        CUDA_CHECK(cudaMemcpy(impl_->cache_raw, fwd.color.data, fwd.color.bytes(),
-                              cudaMemcpyDeviceToDevice));
-        CUDA_CHECK(cudaMemcpy(impl_->cache_gray, gray_pre, in_bytes,
-                              cudaMemcpyDeviceToDevice));
-        impl_->cached_orig_w = w;
-        impl_->cached_orig_h = h;
-        impl_->cached_low_w = fwd.color.w;
-        impl_->cached_low_h = fwd.color.h;
-        impl_->has_cache = true;
+        {
+            Impl::CacheSlot& slot = impl_->slot_for(cache_token);
+            Impl::ensure_slot_cache(slot, fwd.color.bytes(), in_bytes);
+            CUDA_CHECK(cudaMemcpy(slot.raw, fwd.color.data, fwd.color.bytes(),
+                                  cudaMemcpyDeviceToDevice));
+            CUDA_CHECK(cudaMemcpy(slot.gray, gray_pre, in_bytes,
+                                  cudaMemcpyDeviceToDevice));
+            slot.orig_w = w;
+            slot.orig_h = h;
+            slot.low_w = fwd.color.w;
+            slot.low_h = fwd.color.h;
+            impl_->current_token_ = cache_token;
+            impl_->has_current_ = true;
+            impl_->evict_cache_slots();
+        }
         const Anime4kOutput fin = anime4k_finish_u8(
             out_dev, w, h, std::clamp(pp.anime4k_strength, 0.0f, 1.0f),
             pp.upscale_factor >= 2 ? 2 : 1, impl_->arena, 0);
+        const PrintFinishOutput pfin = print_finish_u8(
+            fin.data, fin.w, fin.h,
+            {std::clamp(pp.paper_grain, 0.0f, 1.0f),
+             std::clamp(pp.halftone, 0.0f, 1.0f),
+             std::clamp(pp.chromatic_aberration, 0.0f, 1.0f),
+             {pp.print_order[0], pp.print_order[1], pp.print_order[2]}},
+            impl_->arena, 0);
         const std::size_t out_px =
-            static_cast<std::size_t>(fin.w) * static_cast<std::size_t>(fin.h);
-        std::vector<std::uint8_t> bgr(out_px * 3);
-        CUDA_CHECK(cudaMemcpy(bgr.data(), fin.data, bgr.size(), cudaMemcpyDeviceToHost));
+            static_cast<std::size_t>(pfin.w) * static_cast<std::size_t>(pfin.h);
+        const bool use_device_rgba = device_out != nullptr;
+        if (use_device_rgba) {
+            impl_->ensure_interop_rgba(out_px * 4);
+            bgr_to_rgba_u8(pfin.data, impl_->interop_rgba, pfin.w, pfin.h, 0);
+            device_out->rgba = impl_->interop_rgba;
+            device_out->w = pfin.w;
+            device_out->h = pfin.h;
+        }
+        result.w = pfin.w;
+        result.h = pfin.h;
+        result.rgba.resize(out_px * 4);
+        if (use_device_rgba) {
+            // The GPU already produced RGBA for the interop path: copy it
+            // straight to the host image (skips the 16.5 MB BGR transfer
+            // and the scalar BGR->RGBA conversion loop, ~3.5 ms at 5.5 MP).
+            CUDA_CHECK(cudaMemcpy(result.rgba.data(), impl_->interop_rgba,
+                                  out_px * 4, cudaMemcpyDeviceToHost));
+        } else {
+            std::vector<std::uint8_t> bgr(out_px * 3);
+            CUDA_CHECK(cudaMemcpy(bgr.data(), pfin.data, bgr.size(),
+                                  cudaMemcpyDeviceToHost));
+            for (std::size_t i = 0; i < out_px; ++i) {
+                result.rgba[i * 4 + 0] = bgr[i * 3 + 2];
+                result.rgba[i * 4 + 1] = bgr[i * 3 + 1];
+                result.rgba[i * 4 + 2] = bgr[i * 3 + 0];
+                result.rgba[i * 4 + 3] = 255;
+            }
+        }
         if (const char* dbg = std::getenv("MANGA_GRAPH_DEBUG"); dbg != nullptr && *dbg != '\0') {
             std::fprintf(stderr, "[arena] peak_above_session=%.1f MiB high_water=%.1f MiB capacity=%.1f MiB\n",
                          (impl_->arena.high_water_mark() - session.offset) / (1024.0 * 1024.0),
@@ -232,16 +415,6 @@ MangaEngine::Image MangaEngine::colorize_gray(const std::uint8_t* gray, int w, i
                          impl_->arena.capacity() / (1024.0 * 1024.0));
         }
         impl_->arena.rewind(session);
-
-        result.w = fin.w;
-        result.h = fin.h;
-        result.rgba.resize(out_px * 4);
-        for (std::size_t i = 0; i < out_px; ++i) {
-            result.rgba[i * 4 + 0] = bgr[i * 3 + 2];
-            result.rgba[i * 4 + 1] = bgr[i * 3 + 1];
-            result.rgba[i * 4 + 2] = bgr[i * 3 + 0];
-            result.rgba[i * 4 + 3] = 255;
-        }
     } catch (const std::exception& e) {
         impl_->arena.rewind(session);  // never leak arena bump across jobs
         if (error != nullptr) *error = e.what();
@@ -251,43 +424,73 @@ MangaEngine::Image MangaEngine::colorize_gray(const std::uint8_t* gray, int w, i
 }
 
 MangaEngine::Image MangaEngine::reapply_post(const ColorizeParams& post,
-                                             std::string* error) {
+                                             std::string* error,
+                                             std::uint64_t cache_token,
+                                             DeviceImage* device_out) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     Image result;
-    if (!impl_->has_cache || impl_->cache_raw == nullptr) {
+    const std::uint64_t key = cache_token != 0 ? cache_token : impl_->current_token_;
+    auto slot_it = impl_->cache_slots_.find(key);
+    if (!impl_->has_current_ || slot_it == impl_->cache_slots_.end() ||
+        slot_it->second.raw == nullptr) {
         if (error != nullptr) *error = "no cached colorize result";
         return result;
     }
+    Impl::CacheSlot& slot = slot_it->second;
+    impl_->touch_slot(key);
     const auto session = impl_->arena.mark();
     try {
         const LabFuseParams params{std::clamp(post.lab_intensity, 0.0f, 1.0f),
                                    std::clamp(post.ink_strength, 0.0f, 1.0f),
                                    std::clamp(post.color_hold, 0.0f, 1.0f),
-                                   std::clamp(post.vibrance, -0.5f, 0.5f)};
-        const int w = impl_->cached_orig_w, h = impl_->cached_orig_h;
+                                   std::clamp(post.vibrance, -0.5f, 0.5f),
+                                   std::clamp(post.brightness, -0.5f, 0.5f),
+                                   std::clamp(post.contrast, 0.5f, 1.5f),
+                                   std::clamp(post.pastel_revive, 0.0f, 1.0f)};
+        const int w = slot.orig_w, h = slot.orig_h;
         const std::size_t in_bytes = static_cast<std::size_t>(w) * h;
         auto* out_dev =
             reinterpret_cast<std::uint8_t*>(impl_->arena.alloc_bytes(in_bytes * 3));
-        const GpuTensor raw(impl_->cache_raw, 1, 3, impl_->cached_low_h,
-                            impl_->cached_low_w);
-        lab_fuse_highres_u8(raw, impl_->cache_gray, h, w, out_dev, params, 0);
+        const GpuTensor raw(slot.raw, 1, 3, slot.low_h, slot.low_w);
+        lab_fuse_highres_u8(raw, slot.gray, h, w, out_dev, params, 0);
         const Anime4kOutput fin = anime4k_finish_u8(
             out_dev, w, h, std::clamp(post.anime4k_strength, 0.0f, 1.0f),
             post.upscale_factor >= 2 ? 2 : 1, impl_->arena, 0);
+        const PrintFinishOutput pfin = print_finish_u8(
+            fin.data, fin.w, fin.h,
+            {std::clamp(post.paper_grain, 0.0f, 1.0f),
+             std::clamp(post.halftone, 0.0f, 1.0f),
+             std::clamp(post.chromatic_aberration, 0.0f, 1.0f),
+             {post.print_order[0], post.print_order[1], post.print_order[2]}},
+            impl_->arena, 0);
         const std::size_t out_px =
-            static_cast<std::size_t>(fin.w) * static_cast<std::size_t>(fin.h);
-        std::vector<std::uint8_t> bgr(out_px * 3);
-        CUDA_CHECK(cudaMemcpy(bgr.data(), fin.data, bgr.size(), cudaMemcpyDeviceToHost));
-        impl_->arena.rewind(session);
-        result.w = fin.w;
-        result.h = fin.h;
-        result.rgba.resize(out_px * 4);
-        for (std::size_t i = 0; i < out_px; ++i) {
-            result.rgba[i * 4 + 0] = bgr[i * 3 + 2];
-            result.rgba[i * 4 + 1] = bgr[i * 3 + 1];
-            result.rgba[i * 4 + 2] = bgr[i * 3 + 0];
-            result.rgba[i * 4 + 3] = 255;
+            static_cast<std::size_t>(pfin.w) * static_cast<std::size_t>(pfin.h);
+        const bool use_device_rgba = device_out != nullptr;
+        if (use_device_rgba) {
+            impl_->ensure_interop_rgba(out_px * 4);
+            bgr_to_rgba_u8(pfin.data, impl_->interop_rgba, pfin.w, pfin.h, 0);
+            device_out->rgba = impl_->interop_rgba;
+            device_out->w = pfin.w;
+            device_out->h = pfin.h;
         }
+        result.w = pfin.w;
+        result.h = pfin.h;
+        result.rgba.resize(out_px * 4);
+        if (use_device_rgba) {
+            CUDA_CHECK(cudaMemcpy(result.rgba.data(), impl_->interop_rgba,
+                                  out_px * 4, cudaMemcpyDeviceToHost));
+        } else {
+            std::vector<std::uint8_t> bgr(out_px * 3);
+            CUDA_CHECK(cudaMemcpy(bgr.data(), pfin.data, bgr.size(),
+                                  cudaMemcpyDeviceToHost));
+            for (std::size_t i = 0; i < out_px; ++i) {
+                result.rgba[i * 4 + 0] = bgr[i * 3 + 2];
+                result.rgba[i * 4 + 1] = bgr[i * 3 + 1];
+                result.rgba[i * 4 + 2] = bgr[i * 3 + 0];
+                result.rgba[i * 4 + 3] = 255;
+            }
+        }
+        impl_->arena.rewind(session);
     } catch (const std::exception& e) {
         impl_->arena.rewind(session);  // never leak arena bump across jobs
         if (error != nullptr) *error = e.what();
@@ -298,13 +501,28 @@ MangaEngine::Image MangaEngine::reapply_post(const ColorizeParams& post,
 
 bool MangaEngine::has_cached_result() {
     std::lock_guard<std::mutex> lock(impl_->mutex);
-    return impl_->has_cache;
+    return impl_->has_current_ &&
+           impl_->cache_slots_.count(impl_->current_token_) > 0;
 }
 
 std::pair<int, int> MangaEngine::cached_image_size() {
     std::lock_guard<std::mutex> lock(impl_->mutex);
-    if (!impl_->has_cache) return {0, 0};
-    return {impl_->cached_orig_w, impl_->cached_orig_h};
+    const auto it = impl_->cache_slots_.find(impl_->current_token_);
+    if (!impl_->has_current_ || it == impl_->cache_slots_.end()) return {0, 0};
+    return {it->second.orig_w, it->second.orig_h};
+}
+
+bool MangaEngine::has_cached_result_for(std::uint64_t cache_token) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    const auto it = impl_->cache_slots_.find(cache_token);
+    return it != impl_->cache_slots_.end() && it->second.raw != nullptr;
+}
+
+std::pair<int, int> MangaEngine::cached_image_size_for(std::uint64_t cache_token) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    const auto it = impl_->cache_slots_.find(cache_token);
+    if (it == impl_->cache_slots_.end()) return {0, 0};
+    return {it->second.orig_w, it->second.orig_h};
 }
 
 MangaEngine::Image MangaEngine::colorize_rgb(const std::uint8_t* rgb, int w, int h,
@@ -369,6 +587,11 @@ bool MangaEngine::save_image(const Image& image, const std::filesystem::path& pa
                                        quality, encode_error);
     if (!ok && error != nullptr) *error = encode_error;
     return ok;
+}
+
+std::filesystem::path MangaEngine::algo_cache_path_for(
+    const std::filesystem::path& weights_path) {
+    return cache_path_for_weights(weights_path);
 }
 
 std::filesystem::path MangaEngine::resolve_weights_path(

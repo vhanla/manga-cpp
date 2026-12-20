@@ -200,10 +200,11 @@ def process_volume(volume: Volume, out_dir: Path, args) -> VolumeResult:
 
         # Pass 2: B/W, aspect and full-bleed filters, then resize + save.
         for page, aspect, gray_metric, edge_lum, edge_sat in candidates:
-            if gray_metric < 5.0:
+            if args.filter_bw and gray_metric < 5.0:
                 result.rejected_bw += 1
                 continue
-            if med_aspect > 0 and abs(aspect - med_aspect) / med_aspect > args.aspect_tol:
+            if args.filter_aspect and med_aspect > 0 and \
+                    abs(aspect - med_aspect) / med_aspect > args.aspect_tol:
                 result.rejected_aspect += 1
                 continue
             if args.filter_full_bleed and edge_lum < 175.0 and (
@@ -240,6 +241,10 @@ def main() -> None:
     parser.add_argument("--aspect-tol", type=float, default=0.08)
     parser.add_argument("--filter-full-bleed", action=argparse.BooleanOptionalAction,
                         default=True)
+    parser.add_argument("--filter-bw", action=argparse.BooleanOptionalAction,
+                        default=True, help="discard near-grayscale pages")
+    parser.add_argument("--filter-aspect", action=argparse.BooleanOptionalAction,
+                        default=True, help="discard aspect-ratio outliers")
     parser.add_argument("--clean-paper", action=argparse.BooleanOptionalAction,
                         default=True)
     parser.add_argument("--target-short-side", type=int, default=512)

@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.vhanla.mangacolorizer</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <name>Manga Colorizer</name>
+  <summary>Colorize manga pages with sparse color hints using CUDA</summary>
+  <description>
+    <p>Manga Colorizer paints black-and-white manga pages from a few color
+    hints. The colorization network runs natively on an NVIDIA GTX 1650
+    (CUDA sm_75) with FP16 weights, CUDA graphs and a fused high-resolution
+    LAB pass, so the result keeps the original line art sharp.</p>
+    <ul>
+      <li>Open single images, folders or CBZ/CBR/ZIP archives and paint hints
+      with a brush while the page recolors asynchronously.</li>
+      <li>Two-page spread reading with LTR/RTL ordering, zoom, pan and a
+      before/after split view.</li>
+      <li>Tune levels, LAB intensity, ink, vibrance, brightness, contrast and
+      print effects without rerunning the network on every slider move.</li>
+      <li>Batch-process a whole comic from the GUI or with the included
+      command-line tool.</li>
+      <li>Copy colorized pages or spreads to the clipboard and save PNG, JPEG
+      or WebP files.</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.vhanla.mangacolorizer.desktop</launchable>
+  <url type="homepage">https://github.com/vhanla/manga-cpp</url>
+  <url type="bugtracker">https://github.com/vhanla/manga-cpp/issues</url>
+  <developer id="io.github.vhanla">
+    <name>vhanla</name>
+  </developer>
+  <categories>
+    <category>Graphics</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-19"/>
+  </releases>
+</component>

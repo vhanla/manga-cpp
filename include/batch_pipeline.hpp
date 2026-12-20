@@ -26,8 +26,15 @@ struct BatchConfig {
     int encode_workers = 3;
     int ring_slots = 4;
     int max_long_side = 576;
+    float dog_clean = 0.0f;  // DoG lineart clean [0,1] (0 = off, unchanged)
+    float pastel_revive = 0.0f;  // OkLch pastel revival [0,1] (0 = off)
+    float paper_clean = 0.0f;  // Sauvola paper flatten [0,1] (0 = off)
     float anime4k_strength = 0.0f;  // 0 = off (default output unchanged)
     int upscale_factor = 1;         // 1 or 2
+    float paper_grain = 0.0f;
+    float halftone = 0.0f;
+    float chromatic_aberration = 0.0f;
+    int print_order[3] = {0, 1, 2};  // 0=CA, 1=halftone, 2=grain
 };
 
 struct BatchResult {

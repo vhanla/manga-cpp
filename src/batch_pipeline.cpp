@@ -274,20 +274,57 @@ BatchResult BatchPipeline::run() {
                 CUDA_CHECK(cudaEventRecord(slot.ev_transfer_done, stream_transfer_));
                 CUDA_CHECK(cudaStreamWaitEvent(stream_compute_, slot.ev_transfer_done));
                 CUDA_CHECK(cudaEventRecord(slot.ev_gpu_begin, stream_compute_));
-                PackedInput packed = colorizer_.prepare(gray_dev, slot.in_h, slot.in_w,
+                const std::uint8_t* gray_src = gray_dev;
+                if (config_.dog_clean > 0.0f || config_.paper_clean > 0.0f) {
+                    auto* gray_pre = reinterpret_cast<std::uint8_t*>(
+                        arena_.alloc_bytes(in_bytes));
+                    CUDA_CHECK(cudaMemcpyAsync(gray_pre, gray_dev, in_bytes,
+                                               cudaMemcpyDeviceToDevice,
+                                               stream_compute_));
+                    if (config_.paper_clean > 0.0f) {
+                        const std::size_t cells =
+                            static_cast<std::size_t>((slot.in_w + 15) / 16) *
+                            ((slot.in_h + 15) / 16);
+                        auto* smean = reinterpret_cast<float*>(
+                            arena_.alloc_bytes(cells * sizeof(float)));
+                        auto* sstd = reinterpret_cast<float*>(
+                            arena_.alloc_bytes(cells * sizeof(float)));
+                        sauvola_clean_u8(gray_pre, smean, sstd, gray_pre, slot.in_w,
+                                         slot.in_h, config_.paper_clean,
+                                         stream_compute_);
+                    }
+                    if (config_.dog_clean > 0.0f) {
+                        auto* dog_tmp = reinterpret_cast<std::uint8_t*>(
+                            arena_.alloc_bytes(in_bytes));
+                        dog_lineart_u8(gray_pre, dog_tmp, gray_dev, gray_pre,
+                                       slot.in_w, slot.in_h, config_.dog_clean,
+                                       stream_compute_);
+                    }
+                    gray_src = gray_pre;
+                }
+                PackedInput packed = colorizer_.prepare(gray_src, slot.in_h, slot.in_w,
                                                         {}, stream_compute_);
                 ForwardOutput fwd = colorizer_.forward(packed, stream_compute_);
                 auto* out_dev =
                     reinterpret_cast<std::uint8_t*>(arena_.alloc_bytes(in_bytes * 3));
-                lab_fuse_highres_u8(fwd.color, gray_dev, slot.in_h, slot.in_w, out_dev,
-                                    LabFuseParams{}, stream_compute_);
+                LabFuseParams lab_params;
+                lab_params.pastel_revive = config_.pastel_revive;
+                lab_fuse_highres_u8(fwd.color, gray_src, slot.in_h, slot.in_w, out_dev,
+                                    lab_params, stream_compute_);
                 const Anime4kOutput fin = anime4k_finish_u8(
                     out_dev, slot.in_w, slot.in_h, config_.anime4k_strength,
                     config_.upscale_factor, arena_, stream_compute_);
-                slot.out_w = fin.w;
-                slot.out_h = fin.h;
+                const PrintFinishOutput pfin = print_finish_u8(
+                    fin.data, fin.w, fin.h,
+                    {config_.paper_grain, config_.halftone,
+                     config_.chromatic_aberration,
+                     {config_.print_order[0], config_.print_order[1],
+                      config_.print_order[2]}},
+                    arena_, stream_compute_);
+                slot.out_w = pfin.w;
+                slot.out_h = pfin.h;
                 const std::size_t out_bytes =
-                    static_cast<std::size_t>(fin.w) * fin.h * 3;
+                    static_cast<std::size_t>(pfin.w) * pfin.h * 3;
                 if (out_bytes > slot.pinned_out_cap) {
                     // Slot is owned by the GPU dispatcher here (encode
                     // workers only touch other slots): grow its pinned
@@ -299,7 +336,7 @@ BatchResult BatchPipeline::run() {
                 CUDA_CHECK(cudaEventRecord(slot.ev_gpu_end, stream_compute_));
                 CUDA_CHECK(cudaEventRecord(slot.ev_compute_done, stream_compute_));
                 CUDA_CHECK(cudaStreamWaitEvent(stream_transfer_, slot.ev_compute_done));
-                CUDA_CHECK(cudaMemcpyAsync(slot.pinned_out, fin.data, out_bytes,
+                CUDA_CHECK(cudaMemcpyAsync(slot.pinned_out, pfin.data, out_bytes,
                                            cudaMemcpyDeviceToHost, stream_transfer_));
                 CUDA_CHECK(cudaEventRecord(slot.ev_done, stream_transfer_));
                 arena_.rewind(session);

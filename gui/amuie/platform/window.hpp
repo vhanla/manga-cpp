@@ -41,6 +41,9 @@ struct KeyEvent {
 
 Window* create(const WindowDesc& desc);
 void destroy(Window* window);
+// Native GLFWwindow* (opaque) for features that need a shared GL context
+// (e.g. CUDA-OpenGL interop on a worker thread).
+void* native_handle(Window* window);
 
 // True when the running desktop exposes a blur-behind API this platform can
 // drive: DWM on Windows and KWin on X11/KDE. Applications use it to decide
@@ -71,13 +74,15 @@ int poll_image_drops(Window* window, std::vector<std::vector<uint8_t>>& out);
 const char* clipboard_get_text(Window* window);
 void clipboard_set_text(Window* window, const char* text);
 
-// Image clipboard (PNG). On X11 the clipboard is read natively (TARGETS
-// enumeration plus INCR transfers, which handles browser clipboards); on
-// Wayland or when that fails it falls back to xclip/wl-paste. Returns false on
-// platforms/desktops without a supported backend or when the clipboard holds
-// no image.
+// Image clipboard (PNG). On X11 both copy and paste are native (owns
+// CLIPBOARD and serves image/png with INCR; paste enumerates TARGETS and
+// follows INCR); on Wayland or when that fails it falls back to wl-copy /
+// wl-paste / xclip. Returns false on platforms/desktops without a supported
+// backend or when the clipboard holds no image.
 bool clipboard_set_image_png(Window* window, const uint8_t* png, size_t size);
 bool clipboard_get_image_png(Window* window, std::vector<uint8_t>& out);
+// Stops the native image-clipboard owner thread during app teardown.
+void clipboard_shutdown();
 bool should_close(Window* window);
 void set_should_close(Window* window);
 void swap_buffers(Window* window);

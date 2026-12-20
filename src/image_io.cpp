@@ -215,12 +215,17 @@ bool encode_png(const std::filesystem::path& path, const std::uint8_t* bgr, int 
         for (std::size_t i = 0; i < pixels; ++i) {
             std::swap(mutable_bgr[i * 3 + 0], mutable_bgr[i * 3 + 2]);
         }
-        (void)spng_set_option(ctx, SPNG_IMG_COMPRESSION_LEVEL, 1);
+        // Default zlib level: noticeably smaller clipboard/saved PNGs than
+        // level 1 while still fast on a single page.
+        (void)spng_set_option(ctx, SPNG_IMG_COMPRESSION_LEVEL, 6);
         int rc = spng_set_ihdr(ctx, &ihdr);
         if (rc == SPNG_OK) {
             // This spng build rejects conversion formats at encode time;
             // SPNG_FMT_PNG (no conversion) streams the RGB8 bytes as-is.
-            rc = spng_encode_image(ctx, bgr, pixels * 3, SPNG_FMT_PNG, 0);
+            // FINALIZE writes the IEND chunk; without it libpng rejects the
+            // file with "Read Error" (PIL happened to tolerate it).
+            rc = spng_encode_image(ctx, bgr, pixels * 3, SPNG_FMT_PNG,
+                                   SPNG_ENCODE_FINALIZE);
         }
         for (std::size_t i = 0; i < pixels; ++i) {
             std::swap(mutable_bgr[i * 3 + 0], mutable_bgr[i * 3 + 2]);
@@ -323,6 +328,94 @@ bool encode_bgr_to_file(const std::filesystem::path& path, const std::uint8_t* b
     return false;
 }
 
+bool decode_png_rgb_bytes(const std::uint8_t* data, std::size_t size,
+                          std::uint8_t* dst, std::size_t capacity, int& out_w,
+                          int& out_h, std::string& error) {
+    spng_ctx* ctx = spng_ctx_new(0);
+    bool ok = false;
+    if (ctx == nullptr) {
+        error = "spng_ctx_new failed";
+    } else if (spng_set_png_buffer(ctx, data, size) != SPNG_OK) {
+        error = "spng_set_png_buffer failed";
+    } else {
+        spng_ihdr ihdr{};
+        if (spng_get_ihdr(ctx, &ihdr) != SPNG_OK) {
+            error = "spng_get_ihdr failed (not a PNG?)";
+        } else {
+            const std::size_t pixels =
+                static_cast<std::size_t>(ihdr.width) * ihdr.height;
+            std::size_t rgb_need = 0;
+            spng_decoded_image_size(ctx, SPNG_FMT_RGB8, &rgb_need);
+            if (pixels > capacity || rgb_need == 0 || rgb_need > capacity * 3) {
+                error = "image exceeds pinned buffer capacity";
+            } else if (spng_decode_image(ctx, dst, rgb_need, SPNG_FMT_RGB8,
+                                         SPNG_DECODE_TRNS) != SPNG_OK) {
+                error = "spng_decode_image(RGB8) failed";
+            } else {
+                out_w = static_cast<int>(ihdr.width);
+                out_h = static_cast<int>(ihdr.height);
+                ok = true;
+            }
+        }
+    }
+    if (ctx != nullptr) spng_ctx_free(ctx);
+    return ok;
+}
+
+bool decode_jpeg_rgb_bytes(const std::uint8_t* data, std::size_t size,
+                           std::uint8_t* dst, std::size_t capacity, int& out_w,
+                           int& out_h, std::string& error) {
+    tjhandle handle = tjInitDecompress();
+    if (handle == nullptr) {
+        error = "tjInitDecompress failed";
+        return false;
+    }
+    int w = 0, h = 0, subsamp = 0, colorspace = 0;
+    bool ok = false;
+    const int rc = tjDecompressHeader3(handle, data,
+                                       static_cast<unsigned long>(size), &w, &h,
+                                       &subsamp, &colorspace);
+    if (rc != 0) {
+        error = std::string("tjDecompressHeader3: ") + tjGetErrorStr2(handle);
+    } else if (w <= 0 || h <= 0 ||
+               static_cast<std::size_t>(w) * static_cast<std::size_t>(h) > capacity) {
+        error = "image exceeds pinned buffer capacity";
+    } else if (tjDecompress2(handle, data,
+                             static_cast<unsigned long>(size), dst, w, 0, h,
+                             TJPF_RGB, 0) != 0) {
+        error = std::string("tjDecompress2(RGB): ") + tjGetErrorStr2(handle);
+    } else {
+        out_w = w;
+        out_h = h;
+        ok = true;
+    }
+    tjDestroy(handle);
+    return ok;
+}
+
+bool decode_webp_rgb_bytes(const std::uint8_t* data, std::size_t size,
+                           std::uint8_t* dst, std::size_t capacity, int& out_w,
+                           int& out_h, std::string& error) {
+    int w = 0, h = 0;
+    if (!WebPGetInfo(data, size, &w, &h)) {
+        error = "WebPGetInfo failed (not a WebP?)";
+        return false;
+    }
+    if (w <= 0 || h <= 0 ||
+        static_cast<std::size_t>(w) * static_cast<std::size_t>(h) > capacity) {
+        error = "image exceeds pinned buffer capacity";
+        return false;
+    }
+    const std::size_t bytes = static_cast<std::size_t>(w) * h * 3;
+    if (WebPDecodeRGBInto(data, size, dst, static_cast<int>(bytes), w * 3) == nullptr) {
+        error = "WebPDecodeRGBInto failed";
+        return false;
+    }
+    out_w = w;
+    out_h = h;
+    return true;
+}
+
 bool decode_gray_from_memory(const std::uint8_t* data, std::size_t size,
                              const std::string& ext_hint, std::uint8_t* dst,
                              std::size_t dst_capacity, int& out_w, int& out_h,
@@ -358,6 +451,55 @@ bool decode_gray_from_memory(const std::uint8_t* data, std::size_t size,
     }
     error = "unsupported or unrecognized image payload";
     return false;
+}
+
+bool decode_rgb_from_memory(const std::uint8_t* data, std::size_t size,
+                            const std::string& ext_hint, std::uint8_t* dst,
+                            std::size_t dst_capacity, int& out_w, int& out_h,
+                            std::string& error) {
+    if (data == nullptr || size == 0 || dst == nullptr) {
+        error = "null/empty image buffer";
+        return false;
+    }
+    std::string ext = ext_hint;
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (!ext.empty() && ext.front() != '.') ext = "." + ext;
+    if (ext.empty()) {
+        if (size >= 8 && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' &&
+            data[3] == 'G') {
+            ext = ".png";
+        } else if (size >= 3 && data[0] == 0xFF && data[1] == 0xD8 &&
+                   data[2] == 0xFF) {
+            ext = ".jpg";
+        } else if (size >= 12 && std::memcmp(data, "RIFF", 4) == 0 &&
+                   std::memcmp(data + 8, "WEBP", 4) == 0) {
+            ext = ".webp";
+        }
+    }
+    if (ext == ".png") {
+        return decode_png_rgb_bytes(data, size, dst, dst_capacity, out_w, out_h,
+                                    error);
+    }
+    if (ext == ".jpg" || ext == ".jpeg") {
+        return decode_jpeg_rgb_bytes(data, size, dst, dst_capacity, out_w, out_h,
+                                     error);
+    }
+    if (ext == ".webp") {
+        return decode_webp_rgb_bytes(data, size, dst, dst_capacity, out_w, out_h,
+                                     error);
+    }
+    error = "unsupported or unrecognized image payload";
+    return false;
+}
+
+bool decode_rgb_to_buffer(const std::filesystem::path& path, std::uint8_t* dst,
+                          std::size_t dst_capacity, int& out_w, int& out_h,
+                          std::string& error) {
+    std::vector<std::uint8_t> bytes;
+    if (!read_file_bytes(path, bytes, error)) return false;
+    return decode_rgb_from_memory(bytes.data(), bytes.size(), lower_ext(path), dst,
+                                  dst_capacity, out_w, out_h, error);
 }
 
 bool decode_image_from_memory(const std::uint8_t* data, std::size_t size,

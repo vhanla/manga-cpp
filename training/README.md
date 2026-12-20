@@ -209,6 +209,11 @@ sección anterior:
 uv run python fetch_hf_dataset.py --max-images 200            # prueba local rápida
 uv run python fetch_hf_dataset.py --repo MichaelP84/manga-colorization-dataset \
     --column color_image --out-dir data/hf_sample --max-images 3000 --format jpg
+# Flujo local -> Colab en un solo paso (redimensiona a 512 y empaqueta .tar):
+uv run python fetch_hf_dataset.py --out-dir data/manga_512 --max-images 3000 \
+    --target-short-side 512 --pack-tar data/manga_512.tar
+# En Colab: subir manga_512.tar a Drive y extraer con
+#   tar -xf manga_512.tar -C /content/data   (luego DATA_DIR=/content/data)
 ```
 
 - `--repo` (def. `MichaelP84/manga-colorization-dataset`), `--split`
@@ -219,6 +224,16 @@ uv run python fetch_hf_dataset.py --repo MichaelP84/manga-colorization-dataset \
 - `--out-dir` (def. `data/hf_sample`), `--max-images`, `--min-size`
   (def. 320: descarta lado menor inferior), `--format jpg|png` (def. jpg,
   calidad 95).
+- `--target-short-side` (def. `0`): si es > 0, redimensiona en local
+  (Lanczos) para dejar el lado menor en ese valor exacto (p. ej. 512),
+  **solo reduciendo** (nunca agranda). Pre-resizear aquí evita que las
+  CPUs limitadas de Colab decodifiquen y reduzcan páginas enormes en
+  cada época: el trabajo se paga una sola vez en tu PC. Con `0` se
+  conserva la resolución original.
+- `--pack-tar <ruta>` (def. vacío): al terminar, empaqueta el contenido
+  de `--out-dir` en un `.tar` **sin compresión** (los JPG ya lo están;
+  empaquetar es casi instantáneo) e imprime el tamaño en MB, listo para
+  subir a Google Drive y extraer en Colab con `tar -xf`.
 - Filtro B/N: descarta imágenes con `mean(|R-G| + |G-B|) < 3.0` (sobre
   miniatura de 256 px), más conteos de errores de decodificación.
 - Informe final: `downloaded / inspected / rejected_size / rejected_bw`

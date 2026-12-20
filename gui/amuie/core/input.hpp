@@ -35,6 +35,17 @@ struct UIInput {
     int32_t key_right = 0;
     int32_t key_home = 0;
     int32_t key_end = 0;
+    // Press-only counts for the reader/navigation keys: a tap that happens
+    // while a frame is busy decoding is queued by GLFW and delivered here
+    // on the next frame instead of being lost by state sampling. Repeats
+    // (action == GLFW_REPEAT) are excluded so holding a key does not skip
+    // pages at the OS repeat rate.
+    int32_t key_left_press = 0;
+    int32_t key_right_press = 0;
+    int32_t key_home_press = 0;
+    int32_t key_end_press = 0;
+    int32_t key_pgdn_press = 0;
+    int32_t key_pgup_press = 0;
     int32_t key_enter = 0;
     int32_t key_escape = 0;
     int32_t key_tab = 0;

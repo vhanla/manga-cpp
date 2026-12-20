@@ -159,6 +159,42 @@ void main() {
 }
 )GLSL";
 
+// Page images are downscaled a lot when fit to the window: trilinear mip
+// filtering + anisotropic filtering (when the driver exposes it) removes
+// the line-art aliasing/shimmer of plain GL_LINEAR minification.
+// Allocate the full mip chain up front (immutable-like storage, GL 3.3 has
+// no glTexStorage2D here). glGenerateMipmap then only fills existing levels.
+// This matters for CUDA-OpenGL interop textures: generating mips on a
+// single-level texture reallocates levels 1..N and invalidates the CUDA
+// registration (illegal memory access on the next cudaMemcpy2DToArray).
+void allocate_rgba_mip_storage(int w, int h) {
+    int levels = 1;
+    for (int size = w > h ? w : h; size > 1; size >>= 1) ++levels;
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, levels - 1);
+    for (int level = 0; level < levels; ++level) {
+        const int lw = (w >> level) > 0 ? (w >> level) : 1;
+        const int lh = (h >> level) > 0 ? (h >> level) : 1;
+        glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA8, lw, lh, 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, nullptr);
+    }
+}
+
+void apply_minification_filters(GLuint tex) {
+    constexpr GLenum kTextureMaxAnisotropy = 0x84FE;
+    constexpr GLenum kMaxTextureMaxAnisotropy = 0x84FF;
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    GLfloat max_aniso = 1.0f;
+    glGetFloatv(kMaxTextureMaxAnisotropy, &max_aniso);
+    if (glGetError() != GL_NO_ERROR || max_aniso < 2.0f) max_aniso = 1.0f;
+    if (max_aniso > 1.0f) {
+        glTexParameterf(GL_TEXTURE_2D, kTextureMaxAnisotropy,
+                        max_aniso > 8.0f ? 8.0f : max_aniso);
+    }
+}
+
 GLuint compile_shader(GLenum type, const char* source) {
     GLuint shader = glCreateShader(type);
     glShaderSource(shader, 1, &source, nullptr);
@@ -513,10 +549,10 @@ uint64_t OpenGL3Backend::create_texture_impl(const uint8_t* pixels, int w, int h
     glTexImage2D(GL_TEXTURE_2D, 0, format == GL_RGBA ? GL_RGBA8 : GL_RGB8, w, h, 0,
                  format, GL_UNSIGNED_BYTE, pixels);
     glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    apply_minification_filters(tex);
+    glGenerateMipmap(GL_TEXTURE_2D);
     glActiveTexture(GL_TEXTURE0);
 
     impl_->textures[slot].id = impl_->next_tex_id++;
@@ -534,6 +570,87 @@ uint64_t OpenGL3Backend::create_texture_bgr(const uint8_t* bgr, int w, int h,
 uint64_t OpenGL3Backend::create_texture_rgba(const uint8_t* rgba, int w, int h,
                                              int stride) {
     return create_texture_impl(rgba, w, h, stride, GL_RGBA);
+}
+
+uint64_t OpenGL3Backend::create_texture_rgba_empty(int w, int h) {
+    if (!impl_ || w <= 0 || h <= 0) return 0;
+    int slot = -1;
+    for (int i = 0; i < Impl::kMaxTextures; ++i) {
+        if (impl_->textures[i].id == 0) { slot = i; break; }
+    }
+    if (slot < 0) return 0;
+
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    apply_minification_filters(tex);
+    allocate_rgba_mip_storage(w, h);
+    glActiveTexture(GL_TEXTURE0);
+
+    impl_->textures[slot].id = impl_->next_tex_id++;
+    impl_->textures[slot].tex = tex;
+    impl_->textures[slot].w = w;
+    impl_->textures[slot].h = h;
+    return impl_->textures[slot].id;
+}
+
+bool OpenGL3Backend::resize_texture_rgba_empty(uint64_t id, int w, int h) {
+    if (!impl_ || w <= 0 || h <= 0) return false;
+    for (int i = 0; i < Impl::kMaxTextures; ++i) {
+        Impl::TexEntry& e = impl_->textures[i];
+        if (e.id != id) continue;
+        if (e.w == w && e.h == h) return true;
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, e.tex);
+        allocate_rgba_mip_storage(w, h);
+        glActiveTexture(GL_TEXTURE0);
+        e.w = w;
+        e.h = h;
+        return true;
+    }
+    return false;
+}
+
+bool OpenGL3Backend::upload_texture_rgba(uint64_t id, const uint8_t* rgba, int w,
+                                         int h) {
+    if (!impl_ || !rgba || w <= 0 || h <= 0) return false;
+    for (int i = 0; i < Impl::kMaxTextures; ++i) {
+        Impl::TexEntry& e = impl_->textures[i];
+        if (e.id != id) continue;
+        if (e.w != w || e.h != h) return false;
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, e.tex);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+        glGenerateMipmap(GL_TEXTURE_2D);
+        glActiveTexture(GL_TEXTURE0);
+        return true;
+    }
+    return false;
+}
+
+void OpenGL3Backend::generate_mipmaps(uint64_t id) {
+    if (!impl_) return;
+    for (int i = 0; i < Impl::kMaxTextures; ++i) {
+        if (impl_->textures[i].id != id) continue;
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, impl_->textures[i].tex);
+        glGenerateMipmap(GL_TEXTURE_2D);
+        glActiveTexture(GL_TEXTURE0);
+        return;
+    }
+}
+
+unsigned int OpenGL3Backend::texture_gl_name(uint64_t id) const {
+    if (!impl_) return 0;
+    for (int i = 0; i < Impl::kMaxTextures; ++i) {
+        if (impl_->textures[i].id == id) return impl_->textures[i].tex;
+    }
+    return 0;
 }
 
 void OpenGL3Backend::destroy_texture(uint64_t id) {

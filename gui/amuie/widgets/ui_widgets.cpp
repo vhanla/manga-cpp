@@ -72,20 +72,25 @@ uint64_t ui_get_id_rect(UIContext* ctx, Rect r, uint64_t extra) {
     return ui_get_id(ctx, nullptr, pos_id);
 }
 
+bool ui_popup_owns(const UIContext* ctx, uint64_t id) {
+    if (!ctx || ctx->popup_owner_id == 0 || ctx->popup_item_count <= 0) return false;
+    for (int i = 0; i < ctx->popup_item_count; ++i) {
+        if (ui_hash_int(static_cast<uint64_t>(i), ctx->popup_owner_id) == id) return true;
+    }
+    return false;
+}
+
 UIInteraction ui_process_interaction(UIContext* ctx, uint64_t id, Rect r, UIBehavior behavior) {
     UIInteraction res{};
     if (!ctx) return res;
 
-    // If an active popup exists and this widget is not inside the popup's rect,
-    // block normal hover and clicks (modal dismissal behavior).
-    if (ctx->active_popup_id != 0 && id != ctx->active_popup_id) {
-        const bool inside_popup = (r.x >= ctx->active_popup_rect.x - 1.0f &&
-                                   r.x + r.w <= ctx->active_popup_rect.x + ctx->active_popup_rect.w + 1.0f &&
-                                   r.y >= ctx->active_popup_rect.y - 1.0f &&
-                                   r.y + r.h <= ctx->active_popup_rect.y + ctx->active_popup_rect.h + 1.0f);
-        if (!inside_popup) {
-            return res;
-        }
+    // While a popup is open, only its owner (the combo box itself) and its own
+    // item ids may react. Everything else is modal-blocked, including widgets
+    // that happen to sit under the popup rect, so an overlay click can never
+    // leak to the panel beneath.
+    if (ctx->active_popup_id != 0 && id != ctx->active_popup_id &&
+        !ui_popup_owns(ctx, id)) {
+        return res;
     }
 
     const bool cursor_inside = ui_hovered(ctx, r);
@@ -820,18 +825,22 @@ UITextEditResult ui_text_edit(Arena* arena, UIContext* ctx, Rect r, char* buf, s
     return UITextEditResult::None;
 }
 
-bool ui_slider(Arena* arena, UIContext* ctx, Rect r, float* value, float min, float max,
-               const Theme* theme, uint64_t id) {
+bool ui_slider_ex(Arena* arena, UIContext* ctx, Rect r, float* value, float min,
+                  float max, const Theme* theme, uint64_t id, bool enabled,
+                  bool modified, bool bypass) {
     if (!ctx || !value) return false;
     if (!theme) theme = ctx->theme ? ctx->theme : &theme_faceforge();
     if (!id) id = ui_get_id_rect(ctx, r);
 
-    const UIInteraction inter = ui_process_interaction(
-        ctx, id, r, UIBehavior{UIClickTrigger::OnDown, false});
+    UIInteraction inter{};
+    if (enabled) {
+        inter = ui_process_interaction(ctx, id, r,
+                                       UIBehavior{UIClickTrigger::OnDown, false});
+    }
 
     const float span = max - min;
     bool changed = false;
-    if ((inter.down || inter.dragging) && span > 0.0f && r.w > 0.0f) {
+    if (enabled && (inter.down || inter.dragging) && span > 0.0f && r.w > 0.0f) {
         const float frac = std::clamp((ctx->mouse_x - r.x) / r.w, 0.0f, 1.0f);
         const float nv = min + frac * span;
         if (std::fabs(nv - *value) > 1e-6f) {
@@ -844,19 +853,43 @@ bool ui_slider(Arena* arena, UIContext* ctx, Rect r, float* value, float min, fl
         ? std::clamp((*value - min) / span, 0.0f, 1.0f) : 0.0f;
     const float cy = r.y + r.h * 0.5f;
     const float track_h = 4.0f;
-    ui_rect(arena, ctx, Rect{r.x, cy - track_h * 0.5f, r.w, track_h},
-            theme->bg_control, track_h * 0.5f);
+    const Color track = enabled ? theme->bg_control
+                                : color_alpha(theme->bg_control, 0x70);
+    ui_rect(arena, ctx, Rect{r.x, cy - track_h * 0.5f, r.w, track_h}, track,
+            track_h * 0.5f);
+    // Modified-from-default tint: warm amber, clearly distinct from the blue
+    // active accent so a glance tells which controls are no longer at default.
+    const Color modified_col{0xf0, 0x9a, 0x4a, 0xff};
+    const Color fill = !enabled  ? color_alpha(theme->text_dim, 0x80)
+                       : bypass  ? color_alpha(theme->text_dim, 0xb0)
+                       : modified ? modified_col
+                                  : theme->accent;
     if (frac > 0.0f) {
         ui_rect(arena, ctx, Rect{r.x, cy - track_h * 0.5f, r.w * frac, track_h},
-                theme->accent, track_h * 0.5f);
+                fill, track_h * 0.5f);
     }
     const float kr = 6.0f;
     const float kx = r.x + r.w * frac;
-    const Color knob = (inter.hovered || inter.dragging || inter.down)
-        ? theme->accent_hover : theme->accent;
+    const Color knob = !enabled
+                           ? color_alpha(theme->text_dim, 0xc0)
+                           : (modified ? modified_col
+                                       : ((inter.hovered || inter.dragging || inter.down)
+                                              ? theme->accent_hover
+                                              : theme->accent));
     ui_rect(arena, ctx, Rect{kx - kr, cy - kr, kr * 2.0f, kr * 2.0f}, knob, kr);
+    if (enabled && modified) {
+        ui_rect_border(arena, ctx, Rect{kx - kr - 2.5f, cy - kr - 2.5f,
+                                        (kr + 2.5f) * 2.0f, (kr + 2.5f) * 2.0f},
+                       color_alpha(modified_col, 0x99), kr + 2.5f, 1.2f);
+    }
 
     return changed;
+}
+
+bool ui_slider(Arena* arena, UIContext* ctx, Rect r, float* value, float min, float max,
+               const Theme* theme, uint64_t id) {
+    return ui_slider_ex(arena, ctx, r, value, min, max, theme, id, true, false,
+                        false);
 }
 
 void ui_progress(Arena* arena, UIContext* ctx, Rect r, float fraction,
@@ -940,20 +973,59 @@ static bool combo_impl(Arena* arena, UIContext* ctx, Rect rect,
 
     // Render dropdown menu in popup overlay layer if open
     if (ctx->active_popup_id == id) {
+        ctx->popup_owner_id = id;
+        ctx->popup_item_count = item_count;
         const float item_h = 28.0f;
         const float pad = 4.0f;
-        const float popup_h = item_count * item_h + pad * 2.0f;
-        const float popup_w = rect.w;
-        const float popup_x = rect.x;
+        const float content_h = item_count * item_h + pad * 2.0f;
+        // Cap the popup to the viewport and scroll the list inside it instead
+        // of letting a long list run off-screen on small windows.
+        const float max_h = std::max(72.0f, ctx->screen_h - 12.0f);
+        const bool scrollable = content_h > max_h;
+        const float popup_h = std::min(content_h, max_h);
+        const float view_h = popup_h - pad * 2.0f;
+        // Adaptive popup width: wide enough for the longest item label (and
+        // thumbnail/check padding) but never wider than a sensible cap or the
+        // viewport, keeping the popup anchored inside the screen.
+        float longest = 0.0f;
+        for (int i = 0; i < item_count; ++i) {
+            longest = std::max(longest, text_width(items[i], 13.5f, 2));
+        }
+        const float extra_pad = textures ? 62.0f : 42.0f;
+        const float max_popup_w = std::min(560.0f, std::max(rect.w, ctx->screen_w - 16.0f));
+        const float popup_w = std::min(std::max(rect.w, longest + extra_pad), max_popup_w);
+        float popup_x = rect.x;
+        if (popup_x + popup_w > ctx->screen_w - 8.0f) {
+            popup_x = std::max(8.0f, ctx->screen_w - 8.0f - popup_w);
+        }
+        if (popup_x < 8.0f) popup_x = 8.0f;
         float popup_y = rect.y + rect.h + 3.0f;
 
-        // Clamp inside viewport
-        if (popup_y + popup_h > ctx->screen_h - 6.0f && rect.y - popup_h - 3.0f >= 0.0f) {
+        // Clamp inside viewport (flip above if needed, then clamp).
+        if (popup_y + popup_h > ctx->screen_h - 6.0f) {
             popup_y = rect.y - popup_h - 3.0f;
         }
+        popup_y = std::clamp(popup_y, 6.0f,
+                             std::max(6.0f, ctx->screen_h - 6.0f - popup_h));
 
         const Rect popup_rect{popup_x, popup_y, popup_w, popup_h};
         ctx->active_popup_rect = popup_rect;
+
+        const float max_scroll = std::max(0.0f, content_h - popup_h);
+        if (ctx->popup_scroll_id != id || ctx->popup_just_opened) {
+            ctx->popup_scroll_id = id;
+            // Open with the selected item centered in the visible area.
+            const float sel_y = pad + static_cast<float>(sel) * item_h;
+            ctx->popup_scroll =
+                std::clamp(sel_y - view_h * 0.5f, 0.0f, max_scroll);
+        }
+        if (scrollable && ui_hovered(ctx, popup_rect) &&
+            ctx->scroll_delta != 0.0f) {
+            ctx->popup_scroll = std::clamp(
+                ctx->popup_scroll - ctx->scroll_delta * item_h * 1.5f, 0.0f,
+                max_scroll);
+            ctx->scroll_delta = 0.0f;  // consumed: never reaches the canvas
+        }
 
         // Switch to popup layer so items render on top of all normal content
         ctx->in_popup_layer = true;
@@ -963,8 +1035,16 @@ static bool combo_impl(Arena* arena, UIContext* ctx, Rect rect,
         ui_rect(arena, ctx, popup_rect, theme->bg_raised, 6.0f);
         ui_rect_border(arena, ctx, popup_rect, theme->border_strong, 6.0f, 1.0f);
 
+        const Rect view{popup_x, popup_y + pad, popup_w, view_h};
+        ui_clip(arena, ctx, view);
+
         for (int i = 0; i < item_count; ++i) {
-            const Rect item_r{popup_x + pad, popup_y + pad + i * item_h, popup_w - pad * 2.0f, item_h};
+            const float iy = popup_y + pad + static_cast<float>(i) * item_h -
+                             ctx->popup_scroll;
+            if (iy + item_h <= view.y + 0.5f || iy >= view.y + view_h - 0.5f) {
+                continue;  // scrolled out of view: no draw, no interaction
+            }
+            const Rect item_r{popup_x + pad, iy, popup_w - pad * 2.0f, item_h};
             const uint64_t item_id = ui_hash_int(static_cast<uint64_t>(i), id);
             const UIInteraction item_in = ui_process_interaction(ctx, item_id, item_r);
 
@@ -1011,7 +1091,27 @@ static bool combo_impl(Arena* arena, UIContext* ctx, Rect rect,
                 ctx->active_popup_id = 0;
                 ctx->active_popup_rect = Rect{};
                 changed = true;
+                // Consume the click so widgets underneath the popup (drawn
+                // later in the same frame) do not also react to this release.
+                ctx->mouse_left_clicked = false;
+                ctx->mouse_left_released = false;
             }
+        }
+
+        ui_clip(arena, ctx, Rect{0.0f, 0.0f, ctx->screen_w, ctx->screen_h});
+
+        if (scrollable) {
+            const float track_y = popup_y + pad;
+            const float thumb_h =
+                std::max(20.0f, view_h * popup_h / content_h);
+            const float frac = max_scroll > 0.0f ? ctx->popup_scroll / max_scroll : 0.0f;
+            ui_rect(arena, ctx,
+                    Rect{popup_x + popup_w - 5.0f, track_y, 3.0f, view_h},
+                    color_alpha(theme->border, 0xa0), 1.5f);
+            ui_rect(arena, ctx,
+                    Rect{popup_x + popup_w - 5.0f,
+                         track_y + frac * (view_h - thumb_h), 3.0f, thumb_h},
+                    theme->border_strong, 1.5f);
         }
 
         ctx->in_popup_layer = false;
@@ -1105,48 +1205,93 @@ int ui_context_menu(Arena* arena, UIContext* ctx, uint64_t menu_id,
     if (ctx->active_popup_id != menu_id) return -1;
     if (!theme) theme = ctx->theme ? ctx->theme : &theme_faceforge();
 
+    ctx->popup_owner_id = menu_id;
+    ctx->popup_item_count = item_count;
+
     const float item_h = 28.0f;
     const float sep_h = 9.0f;
     const float pad = 4.0f;
-    const float menu_w = 210.0f;
 
-    float total_h = pad * 2.0f;
+    // Width fits the longest label/action so long MRU names stay readable, but
+    // stays inside the viewport (labels are ellipsized to the item rect).
+    float widest = 170.0f;
+    float content_h = pad * 2.0f;
     for (int i = 0; i < item_count; ++i) {
-        total_h += items[i].separator ? sep_h : item_h;
+        if (items[i].separator) {
+            content_h += sep_h;
+            continue;
+        }
+        content_h += item_h;
+        const char* label = items[i].label ? items[i].label : "";
+        float row_w = (items[i].icon != 0 ? 30.0f : 12.0f) +
+                      text_width(label, 13.5f, 2) + 24.0f;
+        if (items[i].shortcut && *items[i].shortcut) {
+            row_w += text_width(items[i].shortcut, 12.0f, 0) + 22.0f;
+        }
+        widest = std::max(widest, row_w);
     }
+    const float max_w = std::max(160.0f, std::min(520.0f, ctx->screen_w - 12.0f));
+    const float menu_w = std::min(widest, max_w);
+
+    // Scroll when the menu is taller than the viewport (small windows, long
+    // MRU lists): the overlay stays on top and the wheel scrolls its rows.
+    const float max_h = std::max(72.0f, ctx->screen_h - 12.0f);
+    const bool scrollable = content_h > max_h;
+    const float menu_h = std::min(content_h, max_h);
+    const float view_h = menu_h - pad * 2.0f;
 
     float x = ctx->menu_x;
     float y = ctx->menu_y;
-
-    // Clamp inside viewport
     if (x + menu_w > ctx->screen_w - 6.0f) x = ctx->screen_w - menu_w - 6.0f;
-    if (y + total_h > ctx->screen_h - 6.0f) y = ctx->screen_h - total_h - 6.0f;
+    if (y + menu_h > ctx->screen_h - 6.0f) y = ctx->screen_h - menu_h - 6.0f;
     if (x < 6.0f) x = 6.0f;
     if (y < 6.0f) y = 6.0f;
 
-    const Rect menu_rect{x, y, menu_w, total_h};
+    const Rect menu_rect{x, y, menu_w, menu_h};
     ctx->active_popup_rect = menu_rect;
+
+    const float max_scroll = std::max(0.0f, content_h - menu_h);
+    if (ctx->popup_scroll_id != menu_id || ctx->popup_just_opened) {
+        ctx->popup_scroll_id = menu_id;
+        ctx->popup_scroll = 0.0f;
+    }
+    if (scrollable && ui_hovered(ctx, menu_rect) && ctx->scroll_delta != 0.0f) {
+        ctx->popup_scroll = std::clamp(
+            ctx->popup_scroll - ctx->scroll_delta * item_h * 1.5f, 0.0f,
+            max_scroll);
+        ctx->scroll_delta = 0.0f;
+    }
 
     int clicked_index = -1;
 
     ctx->in_popup_layer = true;
 
     // Menu panel background with subtle drop shadow
-    ui_rect(arena, ctx, Rect{x + 2.0f, y + 2.0f, menu_w, total_h}, Color{0, 0, 0, 0x60}, 6.0f);
+    ui_rect(arena, ctx, Rect{x + 2.0f, y + 2.0f, menu_w, menu_h},
+            Color{0, 0, 0, 0x60}, 6.0f);
     ui_rect(arena, ctx, menu_rect, theme->bg_raised, 6.0f);
     ui_rect_border(arena, ctx, menu_rect, theme->border_strong, 6.0f, 1.0f);
 
-    float cur_y = y + pad;
+    ui_clip(arena, ctx, Rect{x, y + pad, menu_w, view_h});
+
+    float cur_y = y + pad - ctx->popup_scroll;
     for (int i = 0; i < item_count; ++i) {
         const MenuItem& item = items[i];
         if (item.separator) {
-            ui_separator(arena, ctx, x + 8.0f, cur_y + 4.0f, menu_w - 16.0f,
-                         color_alpha(theme->border, 0xd0));
+            if (cur_y + sep_h > y + pad && cur_y < y + pad + view_h) {
+                ui_separator(arena, ctx, x + 8.0f, cur_y + 4.0f, menu_w - 16.0f,
+                             color_alpha(theme->border, 0xd0));
+            }
             cur_y += sep_h;
             continue;
         }
 
-        const Rect item_r{x + pad, cur_y, menu_w - pad * 2.0f, item_h};
+        const float row_y = cur_y;
+        cur_y += item_h;
+        if (row_y + item_h <= y + pad + 0.5f || row_y >= y + pad + view_h - 0.5f) {
+            continue;
+        }
+        const Rect item_r{x + pad, row_y, menu_w - pad * 2.0f, item_h};
         const uint64_t item_id = ui_hash_int(static_cast<uint64_t>(i), menu_id);
         const UIInteraction inter = ui_process_interaction(ctx, item_id, item_r);
 
@@ -1158,6 +1303,8 @@ int ui_context_menu(Arena* arena, UIContext* ctx, uint64_t menu_id,
                 clicked_index = i;
                 ctx->active_popup_id = 0;
                 ctx->active_popup_rect = Rect{};
+                ctx->mouse_left_clicked = false;
+                ctx->mouse_left_released = false;
             }
         }
 
@@ -1172,18 +1319,45 @@ int ui_context_menu(Arena* arena, UIContext* ctx, uint64_t menu_id,
         }
 
         const float label_x = item_r.x + (item.icon != 0 ? 30.0f : 12.0f);
-        ui_text(arena, ctx, label_x,
-                item_r.y + (item_h - font_line_height(13.5f)) * 0.5f,
-                item.label ? item.label : "", text_col, 13.5f, 2);
+        const float shortcut_w =
+            (item.shortcut && *item.shortcut)
+                ? (text_width(item.shortcut, 12.0f, 0) + 22.0f)
+                : 0.0f;
+        const float label_max_w = item_r.x + item_r.w - label_x - 8.0f - shortcut_w;
+        const char* shown = ui_text_ellipsized(
+            arena, item.label ? item.label : "", 13.5f, 2,
+            std::max(0.0f, label_max_w));
+        const float text_y =
+            item_r.y + (item_h - font_line_height(13.5f)) * 0.5f;
+        if (item.header) {
+            ui_text_bold(arena, ctx, label_x, text_y, shown, text_col, 13.0f);
+        } else {
+            ui_text(arena, ctx, label_x, text_y, shown, text_col, 13.5f, 2);
+        }
 
         if (item.shortcut && *item.shortcut) {
             const float sw = text_width(item.shortcut, 12.0f, 0);
+            const Color sc = item.header && !item.disabled
+                                 ? (inter.hovered ? theme->text : theme->accent)
+                                 : theme->text_muted;
             ui_text(arena, ctx, item_r.x + item_r.w - sw - 8.0f,
                     item_r.y + (item_h - font_line_height(12.0f)) * 0.5f,
-                    item.shortcut, theme->text_muted, 12.0f, 0);
+                    item.shortcut, sc, 12.0f, 0);
         }
+    }
 
-        cur_y += item_h;
+    ui_clip(arena, ctx, Rect{0.0f, 0.0f, ctx->screen_w, ctx->screen_h});
+
+    if (scrollable) {
+        const float track_y = y + pad;
+        const float thumb_h = std::max(20.0f, view_h * menu_h / content_h);
+        const float frac = max_scroll > 0.0f ? ctx->popup_scroll / max_scroll : 0.0f;
+        ui_rect(arena, ctx, Rect{x + menu_w - 5.0f, track_y, 3.0f, view_h},
+                color_alpha(theme->border, 0xa0), 1.5f);
+        ui_rect(arena, ctx,
+                Rect{x + menu_w - 5.0f, track_y + frac * (view_h - thumb_h), 3.0f,
+                     thumb_h},
+                theme->border_strong, 1.5f);
     }
 
     ctx->in_popup_layer = false;

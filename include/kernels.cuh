@@ -86,11 +86,33 @@ void levels_adjust_u8(const std::uint8_t* in, std::uint8_t* out, int numel,
                       float black_point, float white_point, float gamma,
                       cudaStream_t stream = 0);
 
+// Difference-of-Gaussians lineart cleanup on a grayscale u8 buffer:
+// separable binomial blurs (sigma ~1 vs ~1.7), edge strengthening on the
+// dark side of edges (thick lines are preserved via min with the lightly
+// blurred gray) and soft paper flattening in flat areas. tmp1/tmp2 are
+// full-size scratch buffers; dst may alias src. strength in [0,1].
+void dog_lineart_u8(const std::uint8_t* src, std::uint8_t* tmp1, std::uint8_t* tmp2,
+                    std::uint8_t* dst, int w, int h, float strength,
+                    cudaStream_t stream = 0);
+
+// Soft Sauvola-style paper flattening on a grayscale u8 buffer: local
+// mean/std on a 16 px grid (grid_mean/grid_std hold one float per cell),
+// flat-field gain toward paper white, and paper-side pixels (above the
+// Sauvola threshold T = mean*(1 + k*(std/R - 1))) pulled to uniform paper,
+// which removes illumination gradients, spine shadow and faint
+// bleed-through while leaving ink and tones intact. dst may alias src.
+void sauvola_clean_u8(const std::uint8_t* src, float* grid_mean, float* grid_std,
+                      std::uint8_t* dst, int w, int h, float strength,
+                      cudaStream_t stream = 0);
+
 struct LabFuseParams {
     float lab_intensity = 1.0f;  // 0 = original gray, 1 = full LAB-fused color
     float ink_strength = 0.0f;   // multiply ink mask from the preprocessed gray
     float color_hold = 0.0f;     // ring-sampled dark+saturated line tint
     float vibrance = 0.0f;       // LAB saturation scale (skin tones protected)
+    float brightness = 0.0f;     // [-0.5, 0.5] additive offset on the final RGB
+    float contrast = 1.0f;       // [0.5, 1.5] contrast around mid-grey
+    float pastel_revive = 0.0f;  // [0,1] OkLch pastel chroma revival (0 = off)
 };
 
 void lab_fuse_highres_u8(const GpuTensor& low_rgb,
@@ -113,5 +135,29 @@ struct Anime4kOutput {
 Anime4kOutput anime4k_finish_u8(const std::uint8_t* src_bgr, int w, int h,
                                 float strength, int upscale_factor,
                                 GpuArena& arena, cudaStream_t stream = 0);
+
+// Optional print finish over a BGR8 buffer, applied after the Anime4K
+// stage: radial chromatic aberration, rotated Ben-Day halftone screen,
+// and procedural paper grain (all strengths in [0,1], 0 = stage skipped
+// and buffers untouched). Arena-backed like anime4k_finish_u8, with the
+// same graceful degradation when an intermediate does not fit.
+struct PrintFinishParams {
+    float paper_grain = 0.0f;
+    float halftone = 0.0f;
+    float chromatic_aberration = 0.0f;
+    int order[3] = {0, 1, 2};  // stage ids: 0=CA, 1=halftone, 2=grain
+};
+struct PrintFinishOutput {
+    const std::uint8_t* data = nullptr;
+    int w = 0, h = 0;
+};
+PrintFinishOutput print_finish_u8(const std::uint8_t* src_bgr, int w, int h,
+                                  PrintFinishParams params, GpuArena& arena,
+                                  cudaStream_t stream = 0);
+
+// BGR8 -> RGBA8 device-to-device conversion (for zero-copy display interop).
+void bgr_to_rgba_u8(const std::uint8_t* src_bgr_device,
+                    std::uint8_t* dst_rgba_device, int w, int h,
+                    cudaStream_t stream = 0);
 
 }  // namespace manga

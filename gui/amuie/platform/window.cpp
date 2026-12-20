@@ -35,13 +35,21 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <vector>
 
 #if defined(__linux__)
 #include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 #endif
 
@@ -254,6 +262,10 @@ Window* create(const WindowDesc& desc) {
     glfwSetDropCallback(handle, on_drop);
     g_main_window = w;
     return w;
+}
+
+void* native_handle(Window* window) {
+    return window != nullptr ? static_cast<void*>(window->handle) : nullptr;
 }
 
 void destroy(Window* window) {
@@ -898,6 +910,261 @@ bool x11_clip_read_image(std::vector<uint8_t>& out) {
     return false;
 }
 
+// ---- Native X11 image clipboard owner --------------------------------------
+// GLFW only handles text, and xclip/wl-copy may not be installed. The owner
+// below runs a dedicated X11 connection/window on a background thread: it
+// claims CLIPBOARD and serves TARGETS / TIMESTAMP / image/png requests
+// (including large INCR transfers) for as long as the app is running.
+namespace {
+
+struct X11ClipOwner {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<uint8_t> pending;
+    uint64_t pending_seq = 0;
+    uint64_t done_seq = 0;
+    bool done_ok = false;
+    bool started = false;
+    std::atomic<bool> stop{false};
+    std::thread thread;
+
+    ~X11ClipOwner() {
+        stop.store(true);
+        if (thread.joinable() &&
+            thread.get_id() != std::this_thread::get_id()) {
+            thread.join();
+        }
+    }
+};
+
+X11ClipOwner g_clip_owner;
+
+void x11_clip_owner_thread(X11ClipOwner* owner) {
+    Display* dpy = XOpenDisplay(nullptr);
+    if (!dpy) {
+        std::lock_guard<std::mutex> lock(owner->mu);
+        owner->done_seq = owner->pending_seq;
+        owner->done_ok = false;
+        owner->cv.notify_all();
+        return;
+    }
+    const int scr = DefaultScreen(dpy);
+    const ::Window win =
+        XCreateSimpleWindow(dpy, RootWindow(dpy, scr), 0, 0, 1, 1, 0, 0, 0);
+    XSelectInput(dpy, win, PropertyChangeMask);
+    auto A = [&](const char* n) { return XInternAtom(dpy, n, False); };
+    const Atom sel = A("CLIPBOARD");
+    const Atom targets_atom = A("TARGETS");
+    const Atom timestamp_atom = A("TIMESTAMP");
+    const Atom png_atom = A("image/png");
+    const Atom incr_atom = A("INCR");
+    const Atom time_prop = A("MANGA_CLIP_TIME");
+    constexpr size_t kDirectMax = 128u * 1024u;
+    constexpr size_t kChunk = 64u * 1024u;
+
+    std::vector<uint8_t> owned;
+    Time owned_time = CurrentTime;
+    struct IncrXfer {
+        bool active = false;
+        ::Window requestor = None;
+        Atom property = None;
+        Atom type = None;
+        size_t offset = 0;
+    } xfer;
+    std::deque<XEvent> queued_requests;
+
+    uint64_t handled_seq = 0;
+
+    const auto send_reply = [&](const XSelectionRequestEvent& r, Atom prop,
+                                bool ok) {
+        XEvent reply{};
+        reply.xselection.type = SelectionNotify;
+        reply.xselection.display = dpy;
+        reply.xselection.requestor = r.requestor;
+        reply.xselection.selection = r.selection;
+        reply.xselection.target = r.target;
+        reply.xselection.property = ok ? prop : None;
+        reply.xselection.time = r.time;
+        XSendEvent(dpy, r.requestor, False, NoEventMask, &reply);
+        XFlush(dpy);
+    };
+
+    auto handle_request = [&](const XEvent& ev) {
+        const XSelectionRequestEvent& r = ev.xselectionrequest;
+        const Atom prop = r.property != None ? r.property : r.target;
+        bool ok = false;
+        if (r.selection == sel) {
+            if (r.target == targets_atom) {
+                Atom list[3] = {targets_atom, timestamp_atom, png_atom};
+                XChangeProperty(dpy, r.requestor, prop, XA_ATOM, 32,
+                                PropModeReplace,
+                                reinterpret_cast<unsigned char*>(list), 3);
+                ok = true;
+            } else if (r.target == timestamp_atom) {
+                unsigned long tv = static_cast<unsigned long>(owned_time);
+                XChangeProperty(dpy, r.requestor, prop, timestamp_atom, 32,
+                                PropModeReplace,
+                                reinterpret_cast<unsigned char*>(&tv), 1);
+                ok = true;
+            } else if (r.target == png_atom && !owned.empty()) {
+                if (xfer.active) {
+                    queued_requests.push_back(ev);
+                    return;
+                }
+                if (owned.size() <= kDirectMax) {
+                    XChangeProperty(
+                        dpy, r.requestor, prop, png_atom, 8, PropModeReplace,
+                        owned.data(), static_cast<int>(owned.size()));
+                    ok = true;
+                } else {
+                    XSelectInput(dpy, r.requestor, PropertyChangeMask);
+                    unsigned long hint =
+                        static_cast<unsigned long>(owned.size());
+                    XChangeProperty(dpy, r.requestor, prop, incr_atom, 32,
+                                    PropModeReplace,
+                                    reinterpret_cast<unsigned char*>(&hint), 1);
+                    xfer.active = true;
+                    xfer.requestor = r.requestor;
+                    xfer.property = prop;
+                    xfer.type = png_atom;
+                    xfer.offset = 0;
+                    ok = true;
+                }
+            }
+        }
+        send_reply(r, prop, ok);
+    };
+
+    while (!owner->stop.load(std::memory_order_relaxed)) {
+        bool have_payload = false;
+        uint64_t seq = 0;
+        std::vector<uint8_t> payload;
+        {
+            std::lock_guard<std::mutex> lock(owner->mu);
+            if (owner->pending_seq > handled_seq) {
+                seq = owner->pending_seq;
+                payload = owner->pending;
+                have_payload = true;
+            }
+        }
+        if (have_payload) {
+            owned.swap(payload);
+            handled_seq = seq;
+            xfer.active = false;
+            queued_requests.clear();
+            bool ok = false;
+            if (!owned.empty()) {
+                // Obtain a real server timestamp for the selection ownership.
+                XDeleteProperty(dpy, win, time_prop);
+                const unsigned char dummy = 1;
+                XChangeProperty(dpy, win, time_prop, XA_STRING, 8,
+                                PropModeReplace, &dummy, 1);
+                XFlush(dpy);
+                bool got_time = false;
+                for (int i = 0; i < 400 && !got_time; ++i) {
+                    XEvent pe;
+                    while (XCheckTypedWindowEvent(dpy, win, PropertyNotify,
+                                                  &pe)) {
+                        if (pe.xproperty.atom == time_prop) {
+                            owned_time = pe.xproperty.time;
+                            got_time = true;
+                            break;
+                        }
+                    }
+                    if (!got_time) usleep(1000);
+                }
+                XDeleteProperty(dpy, win, time_prop);
+                XSetSelectionOwner(dpy, sel, win,
+                                   got_time ? owned_time : CurrentTime);
+                XFlush(dpy);
+                ok = XGetSelectionOwner(dpy, sel) == win;
+            }
+            {
+                std::lock_guard<std::mutex> lock(owner->mu);
+                owner->done_seq = seq;
+                owner->done_ok = ok;
+            }
+            owner->cv.notify_all();
+        }
+
+        while (XPending(dpy) > 0) {
+            XEvent ev;
+            XNextEvent(dpy, &ev);
+            if (ev.type == SelectionRequest) {
+                handle_request(ev);
+            } else if (ev.type == SelectionClear &&
+                       ev.xselectionclear.selection == sel) {
+                xfer.active = false;
+                queued_requests.clear();
+            } else if (ev.type == PropertyNotify && xfer.active &&
+                       ev.xproperty.window == xfer.requestor &&
+                       ev.xproperty.atom == xfer.property &&
+                       ev.xproperty.state == PropertyDelete) {
+                if (xfer.offset < owned.size()) {
+                    const size_t n = std::min(kChunk, owned.size() - xfer.offset);
+                    XChangeProperty(
+                        dpy, xfer.requestor, xfer.property, xfer.type, 8,
+                        PropModeReplace, owned.data() + xfer.offset,
+                        static_cast<int>(n));
+                    xfer.offset += n;
+                    XFlush(dpy);
+                } else {
+                    // Zero-length property terminates the INCR stream.
+                    XChangeProperty(dpy, xfer.requestor, xfer.property,
+                                    xfer.type, 8, PropModeReplace, nullptr, 0);
+                    XFlush(dpy);
+                    xfer.active = false;
+                    if (!queued_requests.empty()) {
+                        XEvent next = queued_requests.front();
+                        queued_requests.pop_front();
+                        handle_request(next);
+                    }
+                }
+            }
+        }
+
+        struct pollfd pfd;
+        pfd.fd = ConnectionNumber(dpy);
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        ::poll(&pfd, 1, 10);
+    }
+
+    if (win != None) XDestroyWindow(dpy, win);
+    XCloseDisplay(dpy);
+}
+
+bool x11_clip_write_image(const uint8_t* png, size_t size) {
+    if (!png || size == 0) return false;
+    if (!std::getenv("DISPLAY")) return false;
+    X11ClipOwner& owner = g_clip_owner;
+    uint64_t seq = 0;
+    {
+        std::lock_guard<std::mutex> lock(owner.mu);
+        if (!owner.started) {
+            owner.started = true;
+            owner.thread = std::thread(x11_clip_owner_thread, &owner);
+        }
+        owner.pending.assign(png, png + size);
+        seq = ++owner.pending_seq;
+    }
+    std::unique_lock<std::mutex> lock(owner.mu);
+    owner.cv.wait_for(lock, std::chrono::milliseconds(1500),
+                      [&]() { return owner.done_seq >= seq; });
+    return owner.done_seq >= seq && owner.done_ok;
+}
+
+void x11_clip_owner_shutdown() {
+    X11ClipOwner& owner = g_clip_owner;
+    owner.stop.store(true);
+    if (owner.thread.joinable() &&
+        owner.thread.get_id() != std::this_thread::get_id()) {
+        owner.thread.join();
+    }
+}
+
+}  // namespace
+
 // Minimal percent-decode for file:// URIs. Returns empty on a URL that is not a
 // local path.
 std::string x11_uri_to_path(const std::string& uri) {
@@ -948,7 +1215,28 @@ void xdnd_pump(Window* window) {
     ::Window self = glfwGetX11Window(window->handle);
     if (!dpy || self == None) return;
 
-    const Atom a_drop = XInternAtom(dpy, "XdndDrop", False);
+    // Interned once: this pump runs every frame and XInternAtom is a server
+    // round trip, so re-interning per frame wasted several ms/s of latency
+    // in the hot loop.
+    struct XdndAtoms {
+        Atom drop = None, sel = None, incr = None, targets = None,
+             urilist = None, images[4] = {};
+        Display* dpy = nullptr;
+    };
+    static XdndAtoms atoms;
+    if (atoms.dpy != dpy) {
+        atoms.dpy = dpy;
+        atoms.drop = XInternAtom(dpy, "XdndDrop", False);
+        atoms.sel = XInternAtom(dpy, "XdndSelection", False);
+        atoms.incr = XInternAtom(dpy, "INCR", False);
+        atoms.targets = XInternAtom(dpy, "TARGETS", False);
+        atoms.urilist = XInternAtom(dpy, "text/uri-list", False);
+        atoms.images[0] = XInternAtom(dpy, "image/png", False);
+        atoms.images[1] = XInternAtom(dpy, "image/jpeg", False);
+        atoms.images[2] = XInternAtom(dpy, "image/gif", False);
+        atoms.images[3] = XInternAtom(dpy, "image/bmp", False);
+    }
+    const Atom a_drop = atoms.drop;
     struct Want { ::Window win; Atom drop; };
     Want want{self, a_drop};
     XEvent ev;
@@ -963,16 +1251,12 @@ void xdnd_pump(Window* window) {
         const Time drop_time = static_cast<Time>(ev.xclient.data.l[2]);
         if (src == None) continue;
 
-        const Atom a_sel = XInternAtom(dpy, "XdndSelection", False);
-        const Atom a_incr = XInternAtom(dpy, "INCR", False);
-        const Atom a_targets = XInternAtom(dpy, "TARGETS", False);
-        const Atom a_urilist = XInternAtom(dpy, "text/uri-list", False);
-        const Atom a_images[4] = {
-            XInternAtom(dpy, "image/png", False),
-            XInternAtom(dpy, "image/jpeg", False),
-            XInternAtom(dpy, "image/gif", False),
-            XInternAtom(dpy, "image/bmp", False),
-        };
+        const Atom a_sel = atoms.sel;
+        const Atom a_incr = atoms.incr;
+        const Atom a_targets = atoms.targets;
+        const Atom a_urilist = atoms.urilist;
+        const Atom a_images[4] = {atoms.images[0], atoms.images[1], atoms.images[2],
+                                  atoms.images[3]};
 
         std::vector<uint8_t> targets;
         const bool have_targets =
@@ -1061,12 +1345,16 @@ void xdnd_pump(Window* window) {
 // ---- Image clipboard -------------------------------------------------------
 // GLFW only handles text. On Linux, paste reads the X11 selection natively
 // (TARGETS + INCR) and falls back to xclip/wl-paste through a temporary file;
-// copy goes through wl-copy/xclip. Other platforms report failure so the app
-// can show a hint.
+// copy owns the X11 CLIPBOARD selection natively (TARGETS/TIMESTAMP/image/png
+// with INCR for large payloads) and falls back to wl-copy/xclip. Other
+// platforms report failure so the app can show a hint.
 
 bool clipboard_set_image_png(Window* /*window*/, const uint8_t* png, size_t size) {
 #if defined(__linux__)
     if (!png || size == 0) return false;
+#if defined(AMUIE_HAVE_X11)
+    if (x11_clip_write_image(png, size)) return true;
+#endif
     char tmpl[] = "/tmp/faceforge-clip-XXXXXX";
     const int fd = mkstemp(tmpl);
     if (fd < 0) return false;
@@ -1138,6 +1426,12 @@ bool clipboard_get_image_png(Window* /*window*/, std::vector<uint8_t>& out) {
 #else
     (void)out;
     return false;
+#endif
+}
+
+void clipboard_shutdown() {
+#if defined(__linux__) && defined(AMUIE_HAVE_X11)
+    x11_clip_owner_shutdown();
 #endif
 }
 

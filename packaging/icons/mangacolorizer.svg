@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#111827"/>
+      <stop offset="1" stop-color="#1e293b"/>
+    </linearGradient>
+    <linearGradient id="paint" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#38bdf8"/>
+      <stop offset="0.45" stop-color="#a78bfa"/>
+      <stop offset="1" stop-color="#fb7185"/>
+    </linearGradient>
+    <linearGradient id="warm" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fbbf24"/>
+      <stop offset="1" stop-color="#fb7185"/>
+    </linearGradient>
+    <pattern id="dots" width="14" height="14" patternUnits="userSpaceOnUse">
+      <circle cx="4" cy="4" r="2.2" fill="#64748b" opacity="0.55"/>
+    </pattern>
+    <clipPath id="page">
+      <rect x="104" y="76" width="304" height="360" rx="18"/>
+    </clipPath>
+    <clipPath id="leftHalf">
+      <rect x="104" y="76" width="152" height="360"/>
+    </clipPath>
+  </defs>
+
+  <rect x="16" y="16" width="480" height="480" rx="118" fill="url(#bg)"/>
+  <rect x="16" y="16" width="480" height="480" rx="118" fill="none" stroke="#334155" stroke-width="6"/>
+
+  <!-- paper -->
+  <rect x="104" y="76" width="304" height="360" rx="18" fill="#f8f1e3"/>
+  <g clip-path="url(#page)">
+    <!-- right page: colour wash and sunburst -->
+    <rect x="256" y="76" width="152" height="360" fill="url(#paint)" opacity="0.95"/>
+    <g opacity="0.7">
+      <path d="M256 256 408 96v320z" fill="#ffffff" opacity="0.16"/>
+      <path d="M256 256 408 152v208z" fill="#ffffff" opacity="0.12"/>
+      <circle cx="348" cy="176" r="58" fill="url(#warm)"/>
+      <circle cx="348" cy="176" r="58" fill="none" stroke="#111827" stroke-width="7"/>
+    </g>
+
+    <!-- left page: grayscale art -->
+    <g clip-path="url(#leftHalf)">
+      <rect x="104" y="76" width="152" height="360" fill="url(#dots)"/>
+      <path d="M126 358c22-78 58-138 112-166 26-14 48-14 66-4v208H126z" fill="#e5e7eb" stroke="#111827" stroke-width="8" stroke-linejoin="round"/>
+      <path d="M168 248c18-26 42-42 70-44 24-2 44 6 60 22" fill="none" stroke="#111827" stroke-width="10" stroke-linecap="round"/>
+      <circle cx="204" cy="178" r="26" fill="#111827"/>
+      <path d="M126 118h74" stroke="#111827" stroke-width="9" stroke-linecap="round"/>
+      <path d="M126 140h48" stroke="#111827" stroke-width="9" stroke-linecap="round"/>
+    </g>
+
+    <!-- ink panel border -->
+    <rect x="104" y="76" width="304" height="360" rx="18" fill="none" stroke="#111827" stroke-width="12"/>
+    <rect x="256" y="76" width="4" height="360" fill="#111827"/>
+  </g>
+
+  <!-- colour hint dots and sparkle -->
+  <circle cx="186" cy="330" r="17" fill="#fb7185" stroke="#ffffff" stroke-width="5"/>
+  <circle cx="238" cy="210" r="13" fill="#38bdf8" stroke="#ffffff" stroke-width="4"/>
+  <circle cx="300" cy="374" r="11" fill="#fbbf24" stroke="#ffffff" stroke-width="4"/>
+  <path d="M412 84l9 23 23 9-23 9-9 23-9-23-23-9 23-9z" fill="#f8fafc" opacity="0.95"/>
+</svg>

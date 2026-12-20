@@ -23,6 +23,10 @@
 #include <string>
 #include <vector>
 
+#ifndef MANGA_COLORIZER_VERSION
+#define MANGA_COLORIZER_VERSION "dev"
+#endif
+
 namespace {
 
 struct Args {
@@ -37,11 +41,28 @@ struct Args {
     int repeat = 1;
     float anime4k = 0.0f;
     int upscale = 1;
+    float paper_grain = 0.0f;
+    float halftone = 0.0f;
+    float chromatic = 0.0f;
+    int print_order[3] = {0, 1, 2};  // 0=CA, 1=halftone, 2=grain
+    float lab_intensity = 1.0f;
+    float ink = 0.0f;
+    float hold = 0.0f;
+    float vibrance = 0.0f;
+    float brightness = 0.0f;
+    float contrast = 1.0f;
+    float black_point = 0.0f;
+    float white_point = 1.0f;
+    float gamma = 1.0f;
+    float dog_clean = 0.0f;  // DoG lineart clean strength [0,1] (0 = off)
+    float pastel_revive = 0.0f;  // OkLch pastel revival [0,1] (0 = off)
+    float paper_clean = 0.0f;  // Sauvola paper flatten [0,1] (0 = off)
     bool guide = false;
     bool profile = false;
     bool no_graph = false;
     bool retune = false;
     bool help = false;
+    bool show_version = false;
     std::vector<manga::ColorHint> hints;
     bool batch() const { return !input_dir.empty(); }
 };
@@ -71,10 +92,11 @@ void print_usage(const char* prog) {
         stdout,
         "usage: %s --input in.png --output out.png [--weights weights_fp16.bin]\n"
         "            [--size 576] [--repeat N] [--guide] [--profile] [--no-graph] [--retune]\n"
-        "            [--anime4k 0..1] [--upscale 1|2] [--hint x,y,r,g,b,radius]...\n"
+        "            [--anime4k 0..1] [--upscale 1|2] [--paper-grain 0..1] [--halftone 0..1] [--chromatic 0..1] [--order ca,ht,grain] [--hint ...]\n"
         "       %s --input-dir DIR --output-dir DIR [--format png|jpg|webp] [--workers N]\n"
-        "            [--size 576] [--weights weights_fp16.bin] [--retune] [--anime4k 0..1] [--upscale 1|2]\n",
-        prog, prog);
+        "            [--size 576] [--weights weights_fp16.bin] [--retune] [--anime4k 0..1] [--upscale 1|2] [--dog-clean 0..1] [--pastel-revive 0..1] [--paper-clean 0..1]\n"
+        "       %s --version\n",
+        prog, prog, prog);
 }
 
 manga::ColorHint parse_hint(const std::string& text) {
@@ -126,6 +148,64 @@ Args parse_args(int argc, char** argv) {
             args.anime4k = std::stof(value());
         } else if (arg == "--upscale") {
             args.upscale = std::stoi(value());
+        } else if (arg == "--paper-grain") {
+            args.paper_grain = std::stof(value());
+        } else if (arg == "--halftone") {
+            args.halftone = std::stof(value());
+        } else if (arg == "--chromatic") {
+            args.chromatic = std::stof(value());
+        } else if (arg == "--lab-intensity") {
+            args.lab_intensity = std::stof(value());
+        } else if (arg == "--ink") {
+            args.ink = std::stof(value());
+        } else if (arg == "--color-hold") {
+            args.hold = std::stof(value());
+        } else if (arg == "--vibrance") {
+            args.vibrance = std::stof(value());
+        } else if (arg == "--brightness") {
+            args.brightness = std::stof(value());
+        } else if (arg == "--contrast") {
+            args.contrast = std::stof(value());
+        } else if (arg == "--black-point") {
+            args.black_point = std::stof(value());
+        } else if (arg == "--white-point") {
+            args.white_point = std::stof(value());
+        } else if (arg == "--gamma") {
+            args.gamma = std::stof(value());
+        } else if (arg == "--dog-clean") {
+            args.dog_clean = std::stof(value());
+        } else if (arg == "--pastel-revive") {
+            args.pastel_revive = std::stof(value());
+        } else if (arg == "--paper-clean") {
+            args.paper_clean = std::stof(value());
+        } else if (arg == "--order") {
+            const std::string spec = value();
+            int ids[3] = {-1, -1, -1};
+            int cnt = 0;
+            std::size_t pos = 0;
+            while (pos <= spec.size()) {
+                const std::size_t comma = spec.find(',', pos);
+                std::string tok = spec.substr(
+                    pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                const std::size_t b = tok.find_first_not_of(" \t");
+                const std::size_t e = tok.find_last_not_of(" \t");
+                tok = b == std::string::npos ? "" : tok.substr(b, e - b + 1);
+                const int id = (tok == "ca" || tok == "chromatic")    ? 0
+                               : (tok == "ht" || tok == "halftone") ? 1
+                               : (tok == "grain")                   ? 2
+                                                                    : -1;
+                if (cnt < 3) ids[cnt] = id;
+                ++cnt;
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+            if (cnt != 3 || ids[0] < 0 || ids[1] < 0 || ids[2] < 0 ||
+                ids[0] == ids[1] || ids[0] == ids[2] || ids[1] == ids[2]) {
+                fail("--order must be a permutation like ca,ht,grain");
+            }
+            args.print_order[0] = ids[0];
+            args.print_order[1] = ids[1];
+            args.print_order[2] = ids[2];
         } else if (arg == "--hint") {
             args.hints.push_back(parse_hint(value()));
         } else if (arg == "--guide") {
@@ -136,6 +216,8 @@ Args parse_args(int argc, char** argv) {
             args.no_graph = true;
         } else if (arg == "--retune") {
             args.retune = true;
+        } else if (arg == "--version" || arg == "-V") {
+            args.show_version = true;
         } else if (arg == "--help" || arg == "-h") {
             args.help = true;
         } else {
@@ -148,6 +230,23 @@ Args parse_args(int argc, char** argv) {
         fail("--anime4k must be in [0,1]");
     }
     if (args.upscale != 1 && args.upscale != 2) fail("--upscale must be 1 or 2");
+    if (!(args.paper_grain >= 0.0f && args.paper_grain <= 1.0f) ||
+        !(args.halftone >= 0.0f && args.halftone <= 1.0f) ||
+        !(args.chromatic >= 0.0f && args.chromatic <= 1.0f)) {
+        fail("--paper-grain/--halftone/--chromatic must be in [0,1]");
+    }
+    if (!(args.white_point > args.black_point) || !(args.gamma > 0.0f)) {
+        fail("--black-point/--white-point/--gamma out of range");
+    }
+    if (!(args.dog_clean >= 0.0f && args.dog_clean <= 1.0f)) {
+        fail("--dog-clean must be in [0,1]");
+    }
+    if (!(args.pastel_revive >= 0.0f && args.pastel_revive <= 1.0f)) {
+        fail("--pastel-revive must be in [0,1]");
+    }
+    if (!(args.paper_clean >= 0.0f && args.paper_clean <= 1.0f)) {
+        fail("--paper-clean must be in [0,1]");
+    }
     if (args.workers < 1) fail("--workers must be >= 1");
     std::string fmt = args.format;
     std::transform(fmt.begin(), fmt.end(), fmt.begin(),
@@ -208,7 +307,7 @@ void run(const Args& args, const char* prog) {
         }
     }
 
-    constexpr std::size_t kActivationBudget = 1536ull * 1024 * 1024;
+    constexpr std::size_t kActivationBudget = 1152ull * 1024 * 1024;
     constexpr std::size_t kWorkspaceBytes = 128ull * 1024 * 1024;  // NHWC precomp-GEMM
     const std::size_t arena_bytes = manga::weights_arena_bytes(weights_path) +
                                     kWorkspaceBytes + kActivationBudget;
@@ -216,8 +315,7 @@ void run(const Args& args, const char* prog) {
     manga::WeightStore weights;
     weights.load(weights_path, arena);
     const std::filesystem::path cache_path =
-        std::filesystem::path(weights_path).parent_path() /
-        "cudnn_algo_cache.bin";
+        manga::MangaEngine::algo_cache_path_for(weights_path);
     manga::CudnnContext cudnn(arena, kWorkspaceBytes, cache_path, args.retune);
     manga::ColorizeOptions options;
     options.max_long_side = args.size;
@@ -237,8 +335,17 @@ void run(const Args& args, const char* prog) {
         config.decode_workers = args.workers;
         config.encode_workers = args.workers;
         config.max_long_side = args.size;
+        config.dog_clean = args.dog_clean;
+        config.pastel_revive = args.pastel_revive;
+        config.paper_clean = args.paper_clean;
         config.anime4k_strength = args.anime4k;
         config.upscale_factor = args.upscale;
+        config.paper_grain = args.paper_grain;
+        config.halftone = args.halftone;
+        config.chromatic_aberration = args.chromatic;
+        config.print_order[0] = args.print_order[0];
+        config.print_order[1] = args.print_order[1];
+        config.print_order[2] = args.print_order[2];
         manga::BatchPipeline pipeline(colorizer, arena, config);
         const manga::BatchResult result = pipeline.run();
         std::printf("batch: %zu pages processed (%zu failed) in %.3f s = %.2f pages/s\n",
@@ -277,8 +384,40 @@ void run(const Args& args, const char* prog) {
             reinterpret_cast<std::uint8_t*>(arena.alloc_bytes(in_bytes));
         CUDA_CHECK(cudaMemcpy(gray_dev, pinned_in.data, in_bytes,
                               cudaMemcpyHostToDevice));
+        std::uint8_t* gray_src = gray_dev;
+        const bool levels_on = args.black_point > 0.0f || args.white_point < 1.0f ||
+                               args.gamma != 1.0f;
+        if (levels_on || args.dog_clean > 0.0f || args.paper_clean > 0.0f) {
+            auto* gray_pre =
+                reinterpret_cast<std::uint8_t*>(arena.alloc_bytes(in_bytes));
+            if (levels_on) {
+                manga::levels_adjust_u8(gray_dev, gray_pre, static_cast<int>(in_bytes),
+                                        args.black_point, args.white_point, args.gamma, 0);
+            } else {
+                CUDA_CHECK(cudaMemcpy(gray_pre, gray_dev, in_bytes,
+                                      cudaMemcpyDeviceToDevice));
+            }
+            if (args.paper_clean > 0.0f) {
+                const std::size_t cells =
+                    static_cast<std::size_t>((orig_w + 15) / 16) *
+                    ((orig_h + 15) / 16);
+                auto* smean = reinterpret_cast<float*>(
+                    arena.alloc_bytes(cells * sizeof(float)));
+                auto* sstd = reinterpret_cast<float*>(
+                    arena.alloc_bytes(cells * sizeof(float)));
+                manga::sauvola_clean_u8(gray_pre, smean, sstd, gray_pre, orig_w,
+                                        orig_h, args.paper_clean, 0);
+            }
+            if (args.dog_clean > 0.0f) {
+                auto* dog_tmp =
+                    reinterpret_cast<std::uint8_t*>(arena.alloc_bytes(in_bytes));
+                manga::dog_lineart_u8(gray_pre, dog_tmp, gray_dev, gray_pre, orig_w,
+                                      orig_h, args.dog_clean, 0);
+            }
+            gray_src = gray_pre;
+        }
         manga::PackedInput packed =
-            colorizer.prepare(gray_dev, orig_h, orig_w, args.hints, 0);
+            colorizer.prepare(gray_src, orig_h, orig_w, args.hints, 0);
         packed_h = packed.dst_h;
         packed_w = packed.dst_w;
         cudaEventRecord(e_pre, 0);
@@ -291,13 +430,26 @@ void run(const Args& args, const char* prog) {
 
         auto* out_dev =
             reinterpret_cast<std::uint8_t*>(arena.alloc_bytes(in_bytes * 3));
-        manga::lab_fuse_highres_u8(fwd.color, gray_dev, orig_h, orig_w, out_dev,
-                                   manga::LabFuseParams{}, 0);
+        manga::LabFuseParams lp;
+        lp.lab_intensity = std::clamp(args.lab_intensity, 0.0f, 1.0f);
+        lp.ink_strength = std::clamp(args.ink, 0.0f, 1.0f);
+        lp.color_hold = std::clamp(args.hold, 0.0f, 1.0f);
+        lp.vibrance = std::clamp(args.vibrance, -0.5f, 0.5f);
+        lp.brightness = std::clamp(args.brightness, -0.5f, 0.5f);
+        lp.contrast = std::clamp(args.contrast, 0.5f, 1.5f);
+        lp.pastel_revive = std::clamp(args.pastel_revive, 0.0f, 1.0f);
+        manga::lab_fuse_highres_u8(fwd.color, gray_src, orig_h, orig_w, out_dev,
+                                   lp, 0);
         cudaEventRecord(e_lab, 0);
         const manga::Anime4kOutput fin = manga::anime4k_finish_u8(
             out_dev, orig_w, orig_h, args.anime4k, args.upscale, arena, 0);
-        result_w = fin.w;
-        result_h = fin.h;
+        const manga::PrintFinishOutput pfin = manga::print_finish_u8(
+            fin.data, fin.w, fin.h,
+            {args.paper_grain, args.halftone, args.chromatic,
+             {args.print_order[0], args.print_order[1], args.print_order[2]}},
+            arena, 0);
+        result_w = pfin.w;
+        result_h = pfin.h;
         cudaEventRecord(e_anime, 0);
         CUDA_CHECK(cudaEventSynchronize(e_anime));
 
@@ -313,7 +465,7 @@ void run(const Args& args, const char* prog) {
 
         const std::size_t out_bytes =
             static_cast<std::size_t>(result_w) * result_h * 3;
-        CUDA_CHECK(cudaMemcpy(pinned_out.data, fin.data, out_bytes,
+        CUDA_CHECK(cudaMemcpy(pinned_out.data, pfin.data, out_bytes,
                               cudaMemcpyDeviceToHost));
         arena.rewind(session);
     };
@@ -361,7 +513,8 @@ void run(const Args& args, const char* prog) {
         std::printf("preprocess: %.3f ms\n", sum_pre / per_run);
         std::printf("forward: %.3f ms\n", sum_fwd / per_run);
         std::printf("lab_fuse: %.3f ms\n", sum_lab / per_run);
-        if (args.anime4k > 0.0f || args.upscale > 1) {
+        if (args.anime4k > 0.0f || args.upscale > 1 || args.paper_grain > 0.0f ||
+            args.halftone > 0.0f || args.chromatic > 0.0f) {
             std::printf("anime4k: %.3f ms\n", sum_anime / per_run);
         }
         std::printf("total: %.3f ms\n",
@@ -392,7 +545,8 @@ void run(const Args& args, const char* prog) {
     std::printf("preprocess: %.3f ms\n", sum_pre / n);
     std::printf("forward: %.3f ms\n", sum_fwd / n);
     std::printf("lab_fuse: %.3f ms\n", sum_lab / n);
-    if (args.anime4k > 0.0f || args.upscale > 1) {
+    if (args.anime4k > 0.0f || args.upscale > 1 || args.paper_grain > 0.0f ||
+        args.halftone > 0.0f || args.chromatic > 0.0f) {
         std::printf("anime4k: %.3f ms\n", sum_anime / n);
     }
     std::printf("total: %.3f ms\n", (sum_pre + sum_fwd + sum_lab + sum_anime) / n);
@@ -423,7 +577,12 @@ void run(const Args& args, const char* prog) {
 
 int main(int argc, char** argv) {
     try {
-        run(parse_args(argc, argv), argv[0]);
+        const Args args = parse_args(argc, argv);
+        if (args.show_version) {
+            std::printf("manga_colorizer %s\n", MANGA_COLORIZER_VERSION);
+            return 0;
+        }
+        run(args, argv[0]);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());

@@ -1,4 +1,9 @@
 build/
+/dist/
+/.cache/
+/weights/*.bin
+!/weights/weights_fp16.bin
+!/weights/manga_ditov2_step600.bin
 .venv/
 ref/venv-root/
 ref/networks/generator.zip

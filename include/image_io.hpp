@@ -21,6 +21,19 @@ bool decode_gray_to_buffer(const std::filesystem::path& path, std::uint8_t* dst,
                            std::size_t dst_capacity, int& out_w, int& out_h,
                            std::string& error);
 
+// Decodes path (.jpg/.jpeg/.png/.webp) to packed RGB888 in dst
+// (w*h*3 bytes). dst_capacity is the maximum number of pixels (same unit as
+// decode_gray_to_buffer). Used by the GUI to keep the true original image.
+bool decode_rgb_to_buffer(const std::filesystem::path& path, std::uint8_t* dst,
+                          std::size_t dst_capacity, int& out_w, int& out_h,
+                          std::string& error);
+
+// Same as above for clipboard/drag in-memory payloads.
+bool decode_rgb_from_memory(const std::uint8_t* data, std::size_t size,
+                            const std::string& ext_hint, std::uint8_t* dst,
+                            std::size_t dst_capacity, int& out_w, int& out_h,
+                            std::string& error);
+
 // Encodes packed BGR888 (w*h*3 bytes) to path. format is one of
 // "png" (spng, level 1), "jpg"/"jpeg" (turbojpeg 4:4:4, quality),
 // "webp" (quality). PNG has no BGR format in spng: the buffer is channel-

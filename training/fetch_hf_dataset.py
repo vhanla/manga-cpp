@@ -18,6 +18,7 @@ import argparse
 import io
 import os
 import sys
+import tarfile
 from pathlib import Path
 
 import numpy as np
@@ -68,6 +69,21 @@ def is_grayscale(img: Image.Image, threshold: float = 3.0) -> bool:
     return bool(diff.mean() < threshold)
 
 
+def resize_short_side(img: Image.Image, target: int) -> Image.Image:
+    """Downscale proportionally (Lanczos) so the shorter side is exactly
+    target px. Never upscales: images already at or below target are
+    returned unchanged."""
+    w, h = img.size
+    short = min(w, h)
+    if target <= 0 or short <= target:
+        return img
+    if w <= h:
+        new_size = (target, max(1, round(h * target / w)))
+    else:
+        new_size = (max(1, round(w * target / h)), target)
+    return img.resize(new_size, Image.LANCZOS)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", default="MichaelP84/manga-colorization-dataset")
@@ -81,7 +97,16 @@ def main() -> None:
                         help="discard images whose shorter side is below this")
     parser.add_argument("--format", choices=("jpg", "png"), default="jpg")
     parser.add_argument("--quality", type=int, default=95)
+    parser.add_argument("--target-short-side", type=int, default=0,
+                        help="if > 0, downscale (Lanczos) so the shorter side "
+                             "is exactly this many px (never upscales); "
+                             "0 keeps the original resolution")
+    parser.add_argument("--pack-tar", default="",
+                        help="if set, pack --out-dir into this uncompressed "
+                             ".tar at the end (ready to upload to Drive)")
     args = parser.parse_args()
+    if args.target_short_side < 0:
+        parser.error("--target-short-side must be >= 0")
 
     from datasets import load_dataset
 
@@ -120,7 +145,7 @@ def main() -> None:
             rejected_bw += 1
             continue
         dest = out_dir / f"{saved:06d}.{args.format}"
-        rgb = img.convert("RGB")
+        rgb = resize_short_side(img.convert("RGB"), args.target_short_side)
         if args.format == "jpg":
             rgb.save(dest, quality=args.quality)
         else:
@@ -137,6 +162,18 @@ def main() -> None:
           f"rejected_size={rejected_size} rejected_bw={rejected_bw} "
           f"errors={rejected_error}")
     print(f"images in {out_dir}")
+    if args.pack_tar:
+        tar_path = Path(args.pack_tar)
+        tar_path.parent.mkdir(parents=True, exist_ok=True)
+        tar_resolved = tar_path.resolve()
+        members = [p for p in sorted(out_dir.iterdir())
+                   if p.is_file() and p.resolve() != tar_resolved]
+        with tarfile.open(tar_path, "w") as tf:
+            for member in members:
+                tf.add(member, arcname=member.name)
+        size_mb = tar_path.stat().st_size / 1e6
+        print(f"tar packed: {tar_path} ({len(members)} images, "
+              f"{size_mb:.1f} MB) - ready to upload to Google Drive")
     # The streaming datasets iterator spawns background IO threads whose
     # teardown can abort the interpreter shutdown (PyGILState error);
     # all work is flushed above, so exit directly.

@@ -1,5 +1,12 @@
 cmake_minimum_required(VERSION 3.24)
-project(manga_colorizer_cpp LANGUAGES C CXX CUDA)
+
+# Single source of truth for the release version (packaging scripts read it too).
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" MANGA_VERSION LIMIT_COUNT 1)
+string(STRIP "${MANGA_VERSION}" MANGA_VERSION)
+if(MANGA_VERSION STREQUAL "")
+    message(FATAL_ERROR "VERSION file is missing or empty")
+endif()
+project(manga_colorizer_cpp VERSION ${MANGA_VERSION} LANGUAGES C CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -48,6 +55,8 @@ target_compile_options(manga_core PRIVATE
 # ---- CLI + batch -----------------------------------------------------------
 add_executable(manga_colorizer src/main.cpp)
 target_link_libraries(manga_colorizer PRIVATE manga_core)
+target_compile_definitions(manga_colorizer PRIVATE
+    MANGA_COLORIZER_VERSION="${PROJECT_VERSION}")
 
 # ---- GUI (vendored AMUIE, sin tocar el motor) ------------------------------
 find_package(glfw3 3.3 QUIET)
@@ -96,8 +105,11 @@ endif()
 add_executable(manga_gui
     gui/app/main.cpp
     gui/app/ui_manga.cpp
+    gui/app/gl_cuda_interop.cpp
 )
 target_link_libraries(manga_gui PRIVATE amuie manga_core)
+target_compile_definitions(manga_gui PRIVATE
+    MANGA_COLORIZER_VERSION="${PROJECT_VERSION}")
 if(NOT MSVC)
     target_compile_options(manga_gui PRIVATE -Wall -Wextra)
 endif()

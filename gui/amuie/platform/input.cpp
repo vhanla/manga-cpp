@@ -20,6 +20,12 @@ void reset_frame_input(UIInput& in) {
     in.key_right = 0;
     in.key_home = 0;
     in.key_end = 0;
+    in.key_left_press = 0;
+    in.key_right_press = 0;
+    in.key_home_press = 0;
+    in.key_end_press = 0;
+    in.key_pgdn_press = 0;
+    in.key_pgup_press = 0;
     in.key_enter = 0;
     in.key_escape = 0;
     in.key_tab = 0;
@@ -55,14 +61,33 @@ void feed_ui_input(Window* window, UIContext* ctx) {
     for (int i = 0; i < n; ++i) {
         const KeyEvent& e = events[i];
         if (e.action == GLFW_RELEASE) continue;
+        const bool press = e.action == GLFW_PRESS;
         const bool ctrl = in.key_ctrl || (e.mods & GLFW_MOD_CONTROL);
         switch (e.key) {
             case GLFW_KEY_BACKSPACE: ++in.key_backspace; break;
             case GLFW_KEY_DELETE: ++in.key_delete; break;
-            case GLFW_KEY_LEFT: ++in.key_left; break;
-            case GLFW_KEY_RIGHT: ++in.key_right; break;
-            case GLFW_KEY_HOME: ++in.key_home; break;
-            case GLFW_KEY_END: ++in.key_end; break;
+            case GLFW_KEY_LEFT:
+                ++in.key_left;
+                if (press) ++in.key_left_press;
+                break;
+            case GLFW_KEY_RIGHT:
+                ++in.key_right;
+                if (press) ++in.key_right_press;
+                break;
+            case GLFW_KEY_HOME:
+                ++in.key_home;
+                if (press) ++in.key_home_press;
+                break;
+            case GLFW_KEY_END:
+                ++in.key_end;
+                if (press) ++in.key_end_press;
+                break;
+            case GLFW_KEY_PAGE_DOWN:
+                if (press) ++in.key_pgdn_press;
+                break;
+            case GLFW_KEY_PAGE_UP:
+                if (press) ++in.key_pgup_press;
+                break;
             case GLFW_KEY_ENTER:
             case GLFW_KEY_KP_ENTER: ++in.key_enter; break;
             case GLFW_KEY_ESCAPE: ++in.key_escape; break;

@@ -128,6 +128,45 @@ inline constexpr Theme kThemeLight = {
 inline const Theme& theme_faceforge() { return kThemeFaceForge; }
 inline const Theme& theme_light()     { return kThemeLight; }
 
+// Dark editorial palette used by the comic-reader workspace (Manga Colorizer):
+// near-black canvas, flat dark chrome and a single blue accent.
+inline constexpr Theme kThemeManga = {
+    /*bg_app*/            {0x14, 0x16, 0x1a, 0xff},
+    /*bg_header*/         {0x16, 0x18, 0x1c, 0xff},
+    /*bg_toolbar*/        {0x1c, 0x1f, 0x24, 0xff},
+    /*bg_panel*/          {0x15, 0x17, 0x1b, 0xff},
+    /*bg_raised*/         {0x1e, 0x21, 0x27, 0xff},
+    /*bg_control*/        {0x23, 0x26, 0x2d, 0xff},
+    /*bg_control_hover*/  {0x2e, 0x32, 0x3b, 0xff},
+    /*border*/            {0x24, 0x27, 0x2e, 0xff},
+    /*border_strong*/     {0x35, 0x3a, 0x44, 0xff},
+    /*accent*/            {0x2f, 0x6b, 0xe6, 0xff},
+    /*accent_hover*/      {0x45, 0x7f, 0xf5, 0xff},
+    /*accent_pressed*/    {0x24, 0x57, 0xc4, 0xff},
+    /*accent_dim*/        {0x25, 0x45, 0x80, 0xff},
+    /*on_accent*/         {0xff, 0xff, 0xff, 0xff},
+    /*text*/              {0xe9, 0xeb, 0xef, 0xff},
+    /*text_muted*/        {0x9a, 0xa1, 0xac, 0xff},
+    /*text_dim*/          {0x6e, 0x75, 0x80, 0xff},
+    /*danger*/            {0xe5, 0x53, 0x4b, 0xff},
+    /*success*/           {0x3f, 0xb9, 0x50, 0xff},
+    /*bg_window*/         {0x0d, 0x0f, 0x12, 0xff},
+    /*radius_sm*/ 5.0f,
+    /*radius_md*/ 7.0f,
+    /*radius_lg*/ 10.0f,
+    /*space_xs*/  4.0f,
+    /*space_sm*/  6.0f,
+    /*space_md*/  10.0f,
+    /*space_lg*/  14.0f,
+    /*font_sm*/   12.0f,
+    /*font_md*/   13.5f,
+    /*font_lg*/   15.0f,
+    /*font_xl*/   18.0f,
+    /*bp_sidebar_collapsed*/ 900.0f,
+    /*bp_sidebar_narrow*/    1200.0f
+};
+inline const Theme& theme_manga() { return kThemeManga; }
+
 // Acrylic/translucent variant: the window and its surfaces keep their hues but
 // drop most of their opacity so the compositor's blurred desktop shows through.
 // Text, icons and small controls stay (nearly) opaque to remain legible.

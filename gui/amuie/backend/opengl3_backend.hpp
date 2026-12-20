@@ -28,6 +28,14 @@ public:
     void destroy_texture(uint64_t id) override;
     void draw_texture(uint64_t id, Rect dst, Rect uv, Color tint) override;
 
+    // RGBA texture helpers for in-place updates / CUDA-OpenGL interop
+    // (not part of the agnostic renderer contract).
+    uint64_t create_texture_rgba_empty(int w, int h);
+    bool resize_texture_rgba_empty(uint64_t id, int w, int h);
+    bool upload_texture_rgba(uint64_t id, const uint8_t* rgba, int w, int h);
+    unsigned int texture_gl_name(uint64_t id) const;
+    void generate_mipmaps(uint64_t id);
+
     void set_clip(Rect r) override;
     void end_frame() override;
 

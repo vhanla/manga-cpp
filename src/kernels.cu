@@ -491,6 +491,68 @@ __device__ inline float smoothstepf(float a, float b, float x) {
     return t * t * (3.0f - 2.0f * t);
 }
 
+// Perceptual pastel revival in OkLch: soft-mask light, low/mid-chroma
+// pixels (pastels), push their chroma along a curve toward the mid range
+// (C ~ 0.16) with a tiny luminance-dependent hue twist, tame over-vivid
+// chroma back toward C ~ 0.24, and compress out-of-gamut results by
+// pulling lightness toward mid (Ottosson-style) instead of clipping RGB.
+// Operates on finished sRGB floats; only called when strength > 0.
+__device__ inline void oklch_pastel_revive(float& r, float& g, float& b,
+                                           float strength) {
+    r = fminf(fmaxf(r, 0.0f), 1.0f);
+    g = fminf(fmaxf(g, 0.0f), 1.0f);
+    b = fminf(fmaxf(b, 0.0f), 1.0f);
+    const float rl = srgb_to_linear(r), gl = srgb_to_linear(g), bl = srgb_to_linear(b);
+    const float l = cbrtf(0.4122214708f * rl + 0.5363325363f * gl + 0.0514459929f * bl);
+    const float m = cbrtf(0.2119034982f * rl + 0.6806995451f * gl + 0.1073969566f * bl);
+    const float s = cbrtf(0.0883024619f * rl + 0.2817188376f * gl + 0.6299787005f * bl);
+    const float L = 0.2104542553f * l + 0.7936177850f * m - 0.0040720468f * s;
+    const float a = 1.9779984951f * l - 2.4285922050f * m + 0.4505937099f * s;
+    const float bb = 0.0259040371f * l + 0.7827717662f * m - 0.8086757660f * s;
+    const float C = sqrtf(a * a + bb * bb);
+    const float mask_l = smoothstepf(0.55f, 0.75f, L) * (1.0f - smoothstepf(0.93f, 1.0f, L));
+    const float mask_c = smoothstepf(0.015f, 0.05f, C) * (1.0f - smoothstepf(0.13f, 0.20f, C));
+    const float amt_p = strength * mask_l * mask_c;
+    const float amt_v = strength * smoothstepf(0.20f, 0.30f, C);
+    if (amt_p <= 0.0f && amt_v <= 0.0f) return;
+    float c_new = C;
+    if (amt_p > 0.0f) {
+        c_new = C + (0.16f - C) * 0.85f * amt_p + C * 0.35f * amt_p;
+    }
+    if (amt_v > 0.0f) {
+        c_new += (0.24f - c_new) * amt_v * 0.7f;
+    }
+    float hue = atan2f(bb, a) + amt_p * 0.07f * (L - 0.75f);
+    float a2 = c_new * cosf(hue);
+    float b2 = c_new * sinf(hue);
+    // Gamut compression preserving hue/chroma (Ottosson): pull lightness
+    // toward mid in fine steps until the color enters the sRGB gamut.
+    // Fine steps land near the boundary instead of overshooting into
+    // muddy dark tones; at L~0.95 the gamut admits little chroma, so a
+    // vivid pastel necessarily costs some lightness (perceived as depth).
+    float l_use = L;
+    float lr = 0.0f, lg = 0.0f, lb = 0.0f;
+    for (int iter = 0; iter < 48; ++iter) {
+        float ll = l_use + 0.3963377774f * a2 + 0.2158037573f * b2;
+        float mm = l_use - 0.1055613458f * a2 - 0.0638541728f * b2;
+        float ss = l_use - 0.0894841775f * a2 - 1.2914855480f * b2;
+        ll = ll * ll * ll;
+        mm = mm * mm * mm;
+        ss = ss * ss * ss;
+        lr = 4.0767416621f * ll - 3.3077115913f * mm + 0.2309699292f * ss;
+        lg = -1.2684380046f * ll + 2.6097574011f * mm - 0.3413193965f * ss;
+        lb = -0.0041960863f * ll - 0.7034186147f * mm + 1.7076147010f * ss;
+        if (lr >= -0.001f && lr <= 1.001f && lg >= -0.001f && lg <= 1.001f &&
+            lb >= -0.001f && lb <= 1.001f) {
+            break;
+        }
+        l_use = 0.5f + (l_use - 0.5f) * 0.97f;
+    }
+    r = linear_to_srgb(lr);
+    g = linear_to_srgb(lg);
+    b = linear_to_srgb(lb);
+}
+
 // Bilinear LAB sample of the low-res network output. Vibrance scales A/B
 // here (shared by the main sample and the color-hold ring), with skin-tone
 // protection in LAB ranges so faces are not oversaturated.
@@ -543,7 +605,8 @@ __global__ void lab_kernel(const __half* __restrict__ low, int low_h, int low_w,
                            const std::uint8_t* __restrict__ gray_orig, int orig_h,
                            int orig_w, std::uint8_t* __restrict__ out_bgr,
                            std::size_t numel, float lab_intensity, float ink_strength,
-                           float color_hold, float vibrance) {
+                           float color_hold, float vibrance, float brightness,
+                           float contrast, float pastel_revive) {
     const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= numel) return;
     const int y = static_cast<int>(idx / orig_w);
@@ -587,13 +650,28 @@ __global__ void lab_kernel(const __half* __restrict__ low, int low_h, int low_w,
     float r, g, b;
     lab_to_rgb(L_use, a_acc, b_acc, r, g, b);
     const float mul = 1.0f - ink_strength * ink;
-    const auto finish = [v, lab_intensity, mul](float c) -> std::uint8_t {
+    const bool has_grade = brightness != 0.0f || contrast != 1.0f;
+    const auto finishf = [v, lab_intensity, mul, brightness, contrast,
+                          has_grade](float c) -> float {
         const float blended = (v + lab_intensity * (c - v)) * mul;
-        return static_cast<std::uint8_t>(rintf(fminf(fmaxf(blended, 0.0f), 1.0f) * 255.0f));
+        // Brightness/contrast grade the finished pixel; skipped entirely at
+        // the defaults (0 / 1) so the legacy output stays bit-identical.
+        float graded = blended;
+        if (has_grade) {
+            graded = (blended - 0.5f) * contrast + 0.5f + brightness;
+        }
+        return graded;
     };
-    out_bgr[idx * 3 + 0] = finish(b);
-    out_bgr[idx * 3 + 1] = finish(g);
-    out_bgr[idx * 3 + 2] = finish(r);
+    float fr = finishf(r), fg = finishf(g), fb = finishf(b);
+    if (pastel_revive > 0.0f) {
+        oklch_pastel_revive(fr, fg, fb, pastel_revive);
+    }
+    out_bgr[idx * 3 + 0] =
+        static_cast<std::uint8_t>(rintf(fminf(fmaxf(fb, 0.0f), 1.0f) * 255.0f));
+    out_bgr[idx * 3 + 1] =
+        static_cast<std::uint8_t>(rintf(fminf(fmaxf(fg, 0.0f), 1.0f) * 255.0f));
+    out_bgr[idx * 3 + 2] =
+        static_cast<std::uint8_t>(rintf(fminf(fmaxf(fr, 0.0f), 1.0f) * 255.0f));
 }
 
 __global__ void im2col_kernel(const __half* __restrict__ in, __half* __restrict__ col,
@@ -811,6 +889,217 @@ void levels_adjust_u8(const std::uint8_t* in, std::uint8_t* out, int numel,
         in, out, static_cast<std::size_t>(numel), black_point, white_point, gamma);
 }
 
+namespace {
+
+template <int R>
+__device__ inline int dog_binom_weight(int i) {
+    if constexpr (R == 2) {
+        constexpr int kW[5] = {1, 4, 6, 4, 1};
+        return kW[i];
+    } else {
+        constexpr int kW[13] = {1, 12, 66, 220, 495, 792, 924,
+                                792, 495, 220, 66, 12, 1};
+        return kW[i];
+    }
+}
+
+template <int R>
+__global__ void dog_blur_h_kernel(const std::uint8_t* __restrict__ src,
+                                  uint8_t* __restrict__ dst, int w, int h) {
+    const int x = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int y = static_cast<int>(blockIdx.y);
+    if (x >= w || y >= h) return;
+    const std::uint8_t* row = src + static_cast<std::size_t>(y) * w;
+    int acc = 0;
+#pragma unroll
+    for (int k = -R; k <= R; ++k) {
+        const int xx = min(max(x + k, 0), w - 1);
+        acc += dog_binom_weight<R>(k + R) * row[xx];
+    }
+    dst[static_cast<std::size_t>(y) * w + x] =
+        static_cast<std::uint8_t>((acc + (1 << (2 * R - 1))) >> (2 * R));
+}
+
+template <int R>
+__global__ void dog_blur_v_kernel(const std::uint8_t* __restrict__ src,
+                                  uint8_t* __restrict__ dst, int w, int h) {
+    const int x = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int y = static_cast<int>(blockIdx.y);
+    if (x >= w || y >= h) return;
+    int acc = 0;
+#pragma unroll
+    for (int k = -R; k <= R; ++k) {
+        const int yy = min(max(y + k, 0), h - 1);
+        acc += dog_binom_weight<R>(k + R) *
+               src[static_cast<std::size_t>(yy) * w + x];
+    }
+    dst[static_cast<std::size_t>(y) * w + x] =
+        static_cast<std::uint8_t>((acc + (1 << (2 * R - 1))) >> (2 * R));
+}
+
+__global__ void dog_combine_kernel(const std::uint8_t* __restrict__ blur_a,
+                                   const std::uint8_t* __restrict__ blur_b,
+                                   uint8_t* __restrict__ dst, std::size_t numel,
+                                   float strength) {
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x +
+                             threadIdx.x;
+         i < numel; i += stride) {
+        const float a = static_cast<float>(blur_a[i]);
+        const float b = static_cast<float>(blur_b[i]);
+        const float d = a - b;
+        float edge = fminf(fmaxf(-d * (1.0f / 24.0f), 0.0f), 1.0f);
+        edge = edge * edge * (3.0f - 2.0f * edge);
+        const float line_val = 255.0f * (1.0f - edge);
+        const float flat =
+            fminf(fmaxf(1.0f - fabsf(d) * (1.0f / 24.0f), 0.0f), 1.0f);
+        float q = a;
+        if (a > 150.0f) {
+            float t = fminf((a - 150.0f) * (1.0f / 70.0f), 1.0f);
+            t = t * t * (3.0f - 2.0f * t);
+            q = a + (255.0f - a) * flat * t;
+        } else if (a < 90.0f) {
+            float t = fminf((90.0f - a) * (1.0f / 70.0f), 1.0f);
+            t = t * t * (3.0f - 2.0f * t);
+            q = a - a * flat * t;
+        }
+        const float cleaned = a + (q - a) * strength;
+        const float line_mixed = 255.0f + (line_val - 255.0f) * strength;
+        dst[i] = static_cast<std::uint8_t>(
+            rintf(fminf(cleaned, line_mixed)));
+    }
+}
+
+}  // namespace
+
+void dog_lineart_u8(const std::uint8_t* src, std::uint8_t* tmp1, std::uint8_t* tmp2,
+                    std::uint8_t* dst, int w, int h, float strength,
+                    cudaStream_t stream) {
+    if (src == nullptr || tmp1 == nullptr || tmp2 == nullptr || dst == nullptr ||
+        w <= 0 || h <= 0) {
+        fail("dog_lineart: bad args");
+    }
+    strength = fminf(fmaxf(strength, 0.0f), 1.0f);
+    if (strength <= 0.0f) return;
+    const dim3 block(256);
+    const dim3 grid_h(static_cast<unsigned>((w + 255) / 256),
+                      static_cast<unsigned>(h));
+    dog_blur_h_kernel<2><<<grid_h, block, 0, stream>>>(src, tmp1, w, h);
+    dog_blur_v_kernel<2><<<grid_h, block, 0, stream>>>(tmp1, tmp2, w, h);
+    dog_blur_h_kernel<6><<<grid_h, block, 0, stream>>>(src, tmp1, w, h);
+    dog_blur_v_kernel<6><<<grid_h, block, 0, stream>>>(tmp1, dst, w, h);
+    const std::size_t numel = static_cast<std::size_t>(w) * h;
+    std::size_t blocks = (numel + 255) / 256;
+    if (blocks > 65535) blocks = 65535;
+    dog_combine_kernel<<<static_cast<unsigned>(blocks), 256, 0, stream>>>(
+        tmp2, dst, dst, numel, strength);
+}
+
+namespace {
+
+__global__ void sauvola_stats_kernel(const std::uint8_t* __restrict__ src, int w,
+                                     int h, int gw, int gh, float* __restrict__ mean_out,
+                                     float* __restrict__ std_out) {
+    const int idx = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= gw * gh) return;
+    const int cx = idx % gw;
+    const int cy = idx / gw;
+    const int x0 = cx * 16;
+    const int y0 = cy * 16;
+    const int x1 = min(x0 + 16, w);
+    const int y1 = min(y0 + 16, h);
+    float sum = 0.0f;
+    float sumsq = 0.0f;
+    int n = 0;
+    for (int y = y0; y < y1; ++y) {
+        const std::uint8_t* row = src + static_cast<std::size_t>(y) * w;
+        for (int x = x0; x < x1; ++x) {
+            const float v = static_cast<float>(row[x]);
+            sum += v;
+            sumsq += v * v;
+            ++n;
+        }
+    }
+    const float mean = sum / static_cast<float>(max(n, 1));
+    const float var = fmaxf(sumsq / static_cast<float>(max(n, 1)) - mean * mean, 0.0f);
+    mean_out[idx] = mean;
+    std_out[idx] = sqrtf(var);
+}
+
+__device__ inline float sauvola_sample_grid(const float* __restrict__ grid, int gw,
+                                            int gh, float gx, float gy) {
+    const float cx = fminf(fmaxf(gx, 0.0f), static_cast<float>(gw - 1));
+    const float cy = fminf(fmaxf(gy, 0.0f), static_cast<float>(gh - 1));
+    const int x0 = static_cast<int>(floorf(cx));
+    const int y0 = static_cast<int>(floorf(cy));
+    const int x1 = min(x0 + 1, gw - 1);
+    const int y1 = min(y0 + 1, gh - 1);
+    const float wx = cx - static_cast<float>(x0);
+    const float wy = cy - static_cast<float>(y0);
+    const float top = grid[y0 * gw + x0] * (1.0f - wx) + grid[y0 * gw + x1] * wx;
+    const float bot = grid[y1 * gw + x0] * (1.0f - wx) + grid[y1 * gw + x1] * wx;
+    return top * (1.0f - wy) + bot * wy;
+}
+
+__global__ void sauvola_apply_kernel(const std::uint8_t* __restrict__ src,
+                                     const float* __restrict__ grid_mean,
+                                     const float* __restrict__ grid_std, int gw,
+                                     int gh, uint8_t* __restrict__ dst, int w, int h,
+                                     std::size_t numel, float strength) {
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x +
+                             threadIdx.x;
+         i < numel; i += stride) {
+        const int x = static_cast<int>(i % static_cast<std::size_t>(w));
+        const int y = static_cast<int>(i / static_cast<std::size_t>(w));
+        const float gx = (static_cast<float>(x) + 0.5f) * (1.0f / 16.0f) - 0.5f;
+        const float gy = (static_cast<float>(y) + 0.5f) * (1.0f / 16.0f) - 0.5f;
+        const float mean = sauvola_sample_grid(grid_mean, gw, gh, gx, gy);
+        const float stddev = sauvola_sample_grid(grid_std, gw, gh, gx, gy);
+        const float pix = static_cast<float>(src[i]);
+        const float thresh = mean * (1.0f + 0.25f * (stddev * (1.0f / 128.0f) - 1.0f));
+        const float above = smoothstepf(thresh - 10.0f, thresh + 26.0f, pix) *
+                            smoothstepf(120.0f, 180.0f, pix);
+        float gain = 242.0f / fmaxf(mean, 1.0f);
+        gain = fminf(fmaxf(gain, 1.0f), 1.6f);
+        // Protect solid mid-gray fills: only brighten where the local
+        // mean itself is paper-like (a uniform tone patch has mean ~ its
+        // own gray and must not be flat-fielded into paper white).
+        const float mean_gate = smoothstepf(140.0f, 175.0f, mean);
+        gain = 1.0f + (gain - 1.0f) * mean_gate;
+        const float flat = fminf(pix * gain, 255.0f);
+        const float cleaned = flat + (242.0f - flat) * above;
+        const float out = pix + (cleaned - pix) * strength;
+        dst[i] = static_cast<std::uint8_t>(
+            rintf(fminf(fmaxf(out, 0.0f), 255.0f)));
+    }
+}
+
+}  // namespace
+
+void sauvola_clean_u8(const std::uint8_t* src, float* grid_mean, float* grid_std,
+                      std::uint8_t* dst, int w, int h, float strength,
+                      cudaStream_t stream) {
+    if (src == nullptr || grid_mean == nullptr || grid_std == nullptr ||
+        dst == nullptr || w <= 0 || h <= 0) {
+        fail("sauvola_clean: bad args");
+    }
+    strength = fminf(fmaxf(strength, 0.0f), 1.0f);
+    if (strength <= 0.0f) return;
+    const int gw = (w + 15) / 16;
+    const int gh = (h + 15) / 16;
+    const std::size_t cells = static_cast<std::size_t>(gw) * gh;
+    std::size_t blocks = (cells + 255) / 256;
+    if (blocks > 65535) blocks = 65535;
+    sauvola_stats_kernel<<<static_cast<unsigned>(blocks), 256, 0, stream>>>(
+        src, w, h, gw, gh, grid_mean, grid_std);
+    const std::size_t numel = static_cast<std::size_t>(w) * h;
+    std::size_t apply_blocks = (numel + 255) / 256;
+    if (apply_blocks > 65535) apply_blocks = 65535;
+    sauvola_apply_kernel<<<static_cast<unsigned>(apply_blocks), 256, 0, stream>>>(
+        src, grid_mean, grid_std, gw, gh, dst, w, h, numel, strength);
+}
+
 void lab_fuse_highres_u8(const GpuTensor& low_rgb, const std::uint8_t* gray_orig_device,
                          int orig_h, int orig_w, std::uint8_t* out_bgr_device,
                          LabFuseParams params, cudaStream_t stream) {
@@ -823,7 +1112,8 @@ void lab_fuse_highres_u8(const GpuTensor& low_rgb, const std::uint8_t* gray_orig
     lab_kernel<<<blocks_for(numel), 256, 0, stream>>>(
         low_rgb.data, low_rgb.h, low_rgb.w, gray_orig_device, orig_h, orig_w,
         out_bgr_device, numel, params.lab_intensity, params.ink_strength,
-        params.color_hold, params.vibrance);
+        params.color_hold, params.vibrance, params.brightness, params.contrast,
+        params.pastel_revive);
 }
 
 namespace {
@@ -939,7 +1229,7 @@ __global__ void anime4k_sharpen_kernel(const std::uint8_t* __restrict__ src,
         const float gy = (l20 + 2.0f * l21 + l22) - (l00 + 2.0f * l01 + l02);
         const float mag = sqrtf(gx * gx + gy * gy);
         // Sobel step-edge response tops out at 4*255; normalize to [0,1].
-        const float edge = ak_smoothstep(0.03f, 0.30f, mag * (1.0f / 1020.0f));
+        const float edge = ak_smoothstep(0.03f, 0.25f, mag * (1.0f / 1020.0f));
         if (strength <= 0.0f || edge <= 0.0f || mag < 1e-4f) {
             out[0] = ctr[0];
             out[1] = ctr[1];
@@ -953,13 +1243,24 @@ __global__ void anime4k_sharpen_kernel(const std::uint8_t* __restrict__ src,
         const float3 pm = ak_sample_bilinear_bgr(src, w, h,
                                                  static_cast<float>(x) - dx,
                                                  static_cast<float>(y) - dy);
-        const float alpha = strength * edge * 1.25f;
+        const float alpha = strength * edge * 2.0f;
         const float c0 = static_cast<float>(ctr[0]);
         const float c1 = static_cast<float>(ctr[1]);
         const float c2 = static_cast<float>(ctr[2]);
-        out[0] = ak_clamp_u8(c0 + alpha * (2.0f * c0 - pp.x - pm.x));
-        out[1] = ak_clamp_u8(c1 + alpha * (2.0f * c1 - pp.y - pm.y));
-        out[2] = ak_clamp_u8(c2 + alpha * (2.0f * c2 - pp.z - pm.z));
+        // Bound the deblur delta and fade it near white so bright skies /
+        // paper highlights are sharpened without clipping to pure white.
+        const float lim = 40.0f * strength;
+        const auto sharpen_ch = [lim, alpha](float c, float pp_c, float pm_c) {
+            float d = alpha * (2.0f * c - pp_c - pm_c);
+            d = fminf(fmaxf(d, -lim), lim);
+            if (d > 0.0f) {
+                d *= fminf(fmaxf((255.0f - c) * (1.0f / 48.0f), 0.0f), 1.0f);
+            }
+            return c + d;
+        };
+        out[0] = ak_clamp_u8(sharpen_ch(c0, pp.x, pm.x));
+        out[1] = ak_clamp_u8(sharpen_ch(c1, pp.y, pm.y));
+        out[2] = ak_clamp_u8(sharpen_ch(c2, pp.z, pm.z));
     }
 }
 
@@ -1042,6 +1343,243 @@ Anime4kOutput anime4k_finish_u8(const std::uint8_t* src_bgr, int w, int h,
     }
     ak_launch_sharpen(src_bgr, w, h, strength, dst, stream);
     return Anime4kOutput{dst, w, h};
+}
+
+namespace {
+
+__device__ inline float ak_sample_channel_bilinear(const std::uint8_t* src, int w,
+                                                   int h, int c, float fx,
+                                                   float fy) {
+    const float cx = fminf(fmaxf(fx, 0.0f), static_cast<float>(w - 1));
+    const float cy = fminf(fmaxf(fy, 0.0f), static_cast<float>(h - 1));
+    const int x0 = static_cast<int>(cx);
+    const int y0 = static_cast<int>(cy);
+    const int x1 = (x0 + 1 < w) ? x0 + 1 : x0;
+    const int y1 = (y0 + 1 < h) ? y0 + 1 : y0;
+    const float tx = cx - static_cast<float>(x0);
+    const float ty = cy - static_cast<float>(y0);
+    const std::size_t stride = static_cast<std::size_t>(w) * 3;
+    const float v00 = src[static_cast<std::size_t>(y0) * stride + x0 * 3 + c];
+    const float v10 = src[static_cast<std::size_t>(y0) * stride + x1 * 3 + c];
+    const float v01 = src[static_cast<std::size_t>(y1) * stride + x0 * 3 + c];
+    const float v11 = src[static_cast<std::size_t>(y1) * stride + x1 * 3 + c];
+    return (v00 * (1.0f - tx) + v10 * tx) * (1.0f - ty) +
+           (v01 * (1.0f - tx) + v11 * tx) * ty;
+}
+
+// Radial chromatic aberration: R/B channels sampled along the offset
+// from the image center, growing with the squared distance (max shift
+// 5 px at the corners at strength 1). Green stays put.
+__global__ void print_ca_kernel(const std::uint8_t* __restrict__ src, int w,
+                                int h, float strength,
+                                std::uint8_t* __restrict__ dst) {
+    const std::size_t numel = static_cast<std::size_t>(w) * h;
+    const std::size_t step = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    const float cx = static_cast<float>(w - 1) * 0.5f;
+    const float cy = static_cast<float>(h - 1) * 0.5f;
+    for (std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x +
+                               threadIdx.x;
+         idx < numel; idx += step) {
+        const int x = static_cast<int>(idx % static_cast<std::size_t>(w));
+        const int y = static_cast<int>(idx / static_cast<std::size_t>(w));
+        const float nx = (static_cast<float>(x) - cx) / fmaxf(cx, 1.0f);
+        const float ny = (static_cast<float>(y) - cy) / fmaxf(cy, 1.0f);
+        const float shift = strength * 5.0f * 0.5f * (nx * nx + ny * ny);
+        const float ox = nx * shift, oy = ny * shift;
+        const float fx = static_cast<float>(x), fy = static_cast<float>(y);
+        std::uint8_t* out = dst + idx * 3;
+        out[0] = ak_clamp_u8(ak_sample_channel_bilinear(src, w, h, 0, fx + ox, fy + oy));
+        out[1] = src[idx * 3 + 1];
+        out[2] = ak_clamp_u8(ak_sample_channel_bilinear(src, w, h, 2, fx - ox, fy - oy));
+    }
+}
+
+// Rotated Ben-Day screen: per rotated cell, sample the color at the dot
+// center, size the dot by that color's darkness (slight overlap for a
+// gooey ink feel), and blend the halftone rendering over the source.
+__global__ void print_halftone_kernel(const std::uint8_t* __restrict__ src,
+                                      int w, int h, float strength,
+                                      std::uint8_t* __restrict__ dst) {
+    const std::size_t numel = static_cast<std::size_t>(w) * h;
+    const std::size_t step = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    constexpr float kCell = 7.0f;
+    constexpr float kCos = 0.9659258f;  // 15 degrees
+    constexpr float kSin = 0.2588190f;
+    for (std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x +
+                               threadIdx.x;
+         idx < numel; idx += step) {
+        const int x = static_cast<int>(idx % static_cast<std::size_t>(w));
+        const int y = static_cast<int>(idx / static_cast<std::size_t>(w));
+        const float fx = static_cast<float>(x), fy = static_cast<float>(y);
+        const float u = (fx * kCos + fy * kSin) / kCell;
+        const float v = (-fx * kSin + fy * kCos) / kCell;
+        const float iu = floorf(u), iv = floorf(v);
+        const float du = (u - iu - 0.5f) * kCell;
+        const float dv = (v - iv - 0.5f) * kCell;
+        const float dist = sqrtf(du * du + dv * dv);
+        const float cu = (iu + 0.5f) * kCell, cv = (iv + 0.5f) * kCell;
+        const float center_x = cu * kCos - cv * kSin;
+        const float center_y = cu * kSin + cv * kCos;
+        const float3 cc = ak_sample_bilinear_bgr(src, w, h, center_x, center_y);
+        const float lum = (114.0f * cc.x + 587.0f * cc.y + 299.0f * cc.z) *
+                          (1.0f / 255000.0f);
+        const float coverage = fminf(fmaxf((1.0f - lum) * 1.25f, 0.0f), 1.0f);
+        const float radius = kCell * 0.5f * sqrtf(coverage) * 1.15f;
+        const float inside = 1.0f - ak_smoothstep(radius - 0.8f, radius + 0.8f, dist);
+        const std::uint8_t* ctr = src + idx * 3;
+        std::uint8_t* out = dst + idx * 3;
+        for (int c = 0; c < 3; ++c) {
+            const float orig = static_cast<float>(ctr[c]);
+            const float paper = orig * 0.25f + 235.0f * 0.75f;
+            const float dot = (c == 0 ? cc.x : (c == 1 ? cc.y : cc.z)) * 0.92f;
+            const float ht = paper + (dot - paper) * inside;
+            out[c] = ak_clamp_u8(orig + (ht - orig) * strength);
+        }
+    }
+}
+
+__device__ inline std::uint32_t ak_hash2(int x, int y, std::uint32_t seed) {
+    std::uint32_t h = seed ^ static_cast<std::uint32_t>(x * 374761393) ^
+                      static_cast<std::uint32_t>(y * 668265263);
+    h = (h ^ (h >> 13)) * 1274126177u;
+    return h ^ (h >> 16);
+}
+
+__device__ inline float ak_value_noise(float x, float y, std::uint32_t seed) {
+    const int xi = static_cast<int>(floorf(x));
+    const int yi = static_cast<int>(floorf(y));
+    const float tx = x - static_cast<float>(xi);
+    const float ty = y - static_cast<float>(yi);
+    const float sx = tx * tx * (3.0f - 2.0f * tx);
+    const float sy = ty * ty * (3.0f - 2.0f * ty);
+    const float v00 = static_cast<float>(ak_hash2(xi, yi, seed)) *
+                      (1.0f / 4294967295.0f) * 2.0f - 1.0f;
+    const float v10 = static_cast<float>(ak_hash2(xi + 1, yi, seed)) *
+                      (1.0f / 4294967295.0f) * 2.0f - 1.0f;
+    const float v01 = static_cast<float>(ak_hash2(xi, yi + 1, seed)) *
+                      (1.0f / 4294967295.0f) * 2.0f - 1.0f;
+    const float v11 = static_cast<float>(ak_hash2(xi + 1, yi + 1, seed)) *
+                      (1.0f / 4294967295.0f) * 2.0f - 1.0f;
+    return (v00 * (1.0f - sx) + v10 * sx) * (1.0f - sy) +
+           (v01 * (1.0f - sx) + v11 * sx) * sy;
+}
+
+// Procedural paper grain: fine noise plus elongated horizontal fibers,
+// multiplied stronger on paper (bright) than on ink.
+__global__ void print_grain_kernel(const std::uint8_t* __restrict__ src, int w,
+                                   int h, float strength,
+                                   std::uint8_t* __restrict__ dst) {
+    const std::size_t numel = static_cast<std::size_t>(w) * h;
+    const std::size_t step = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x +
+                               threadIdx.x;
+         idx < numel; idx += step) {
+        const int x = static_cast<int>(idx % static_cast<std::size_t>(w));
+        const int y = static_cast<int>(idx / static_cast<std::size_t>(w));
+        const std::uint8_t* ctr = src + idx * 3;
+        const float lum = (114.0f * ctr[0] + 587.0f * ctr[1] + 299.0f * ctr[2]) *
+                          (1.0f / 255000.0f);
+        const float paper_mask = ak_smoothstep(0.2f, 0.85f, lum);
+        const float fx = static_cast<float>(x), fy = static_cast<float>(y);
+        const float fine = ak_value_noise(fx * 0.4f, fy * 0.4f, 12345u);
+        const float fiber = ak_value_noise(fx * 0.08f, fy * 0.3f, 6789u);
+        const float g = fminf(fmaxf(0.75f * fine + 0.55f * fiber, -1.0f), 1.0f);
+        const float factor = 1.0f + strength * 0.32f * g *
+                                     (0.30f + 0.70f * paper_mask);
+        std::uint8_t* out = dst + idx * 3;
+        out[0] = ak_clamp_u8(static_cast<float>(ctr[0]) * factor);
+        out[1] = ak_clamp_u8(static_cast<float>(ctr[1]) * factor);
+        out[2] = ak_clamp_u8(static_cast<float>(ctr[2]) * factor);
+    }
+}
+
+}  // namespace
+
+PrintFinishOutput print_finish_u8(const std::uint8_t* src_bgr, int w, int h,
+                                  PrintFinishParams params, GpuArena& arena,
+                                  cudaStream_t stream) {
+    PrintFinishOutput result{src_bgr, w, h};
+    if (src_bgr == nullptr || w <= 0 || h <= 0) return result;
+    const float ca = fminf(fmaxf(params.chromatic_aberration, 0.0f), 1.0f);
+    const float ht = fminf(fmaxf(params.halftone, 0.0f), 1.0f);
+    const float grain = fminf(fmaxf(params.paper_grain, 0.0f), 1.0f);
+    if (ca <= 0.0f && ht <= 0.0f && grain <= 0.0f) return result;
+
+    const std::size_t bytes = static_cast<std::size_t>(w) * h * 3;
+    const auto stage = [&](const std::uint8_t* in, auto launch) {
+        std::uint8_t* dst = nullptr;
+        try {
+            dst = reinterpret_cast<std::uint8_t*>(arena.alloc_bytes(bytes));
+        } catch (...) {
+            return in;  // degrade: keep the previous stage's buffer
+        }
+        launch(in, dst);
+        return static_cast<const std::uint8_t*>(dst);
+    };
+
+    // Sanitize the requested permutation (fall back to CA -> halftone ->
+    // grain for anything that is not a true permutation of {0,1,2}).
+    int order[3] = {params.order[0], params.order[1], params.order[2]};
+    {
+        bool seen[3] = {false, false, false};
+        bool valid = true;
+        for (int id : order) {
+            if (id < 0 || id > 2 || seen[id]) valid = false;
+            else seen[id] = true;
+        }
+        if (!valid) { order[0] = 0; order[1] = 1; order[2] = 2; }
+    }
+    const std::uint8_t* cur = src_bgr;
+    for (int id : order) {
+        if (id == 0 && ca > 0.0f) {
+            cur = stage(cur, [&](const std::uint8_t* in, std::uint8_t* dst) {
+                const std::size_t numel = static_cast<std::size_t>(w) * h;
+                print_ca_kernel<<<blocks_for(numel), 256, 0, stream>>>(in, w, h, ca, dst);
+            });
+        } else if (id == 1 && ht > 0.0f) {
+            cur = stage(cur, [&](const std::uint8_t* in, std::uint8_t* dst) {
+                const std::size_t numel = static_cast<std::size_t>(w) * h;
+                print_halftone_kernel<<<blocks_for(numel), 256, 0, stream>>>(in, w, h, ht, dst);
+            });
+        } else if (id == 2 && grain > 0.0f) {
+            cur = stage(cur, [&](const std::uint8_t* in, std::uint8_t* dst) {
+                const std::size_t numel = static_cast<std::size_t>(w) * h;
+                print_grain_kernel<<<blocks_for(numel), 256, 0, stream>>>(in, w, h, grain, dst);
+            });
+        }
+    }
+    return PrintFinishOutput{cur, w, h};
+}
+
+namespace {
+
+__global__ void bgr_to_rgba_kernel(const std::uint8_t* __restrict__ src,
+                                   std::uint8_t* __restrict__ dst,
+                                   std::size_t numel) {
+    const std::size_t step = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x +
+                               threadIdx.x;
+         i < numel; i += step) {
+        const std::uint8_t* s = src + i * 3;
+        std::uint8_t* d = dst + i * 4;
+        d[0] = s[2];
+        d[1] = s[1];
+        d[2] = s[0];
+        d[3] = 255;
+    }
+}
+
+}  // namespace
+
+void bgr_to_rgba_u8(const std::uint8_t* src_bgr_device,
+                    std::uint8_t* dst_rgba_device, int w, int h,
+                    cudaStream_t stream) {
+    if (src_bgr_device == nullptr || dst_rgba_device == nullptr || w <= 0 || h <= 0) {
+        fail("bgr_to_rgba_u8: bad args");
+    }
+    const std::size_t numel = static_cast<std::size_t>(w) * h;
+    bgr_to_rgba_kernel<<<blocks_for(numel), 256, 0, stream>>>(
+        src_bgr_device, dst_rgba_device, numel);
 }
 
 }  // namespace manga

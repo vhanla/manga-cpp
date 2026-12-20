@@ -183,6 +183,9 @@ struct MenuItem {
     const char* shortcut = nullptr;
     bool disabled = false;
     bool separator = false;
+    // Group header row (MRU sections): bold label, right-aligned action text
+    // in `shortcut` (e.g. "clear"). Still clickable/reportable.
+    bool header = false;
 };
 
 // Checks if right-click occurred in area. If so, opens menu_id at cursor position.
@@ -219,6 +222,17 @@ UITextEditResult ui_text_edit(Arena* arena, UIContext* ctx, Rect r, char* buf, s
 // returns true on the frames where it changed.
 bool ui_slider(Arena* arena, UIContext* ctx, Rect r, float* value, float min, float max,
                const Theme* theme, uint64_t id = 0);
+
+// Slider with state feedback: `modified` (value != default) tints the fill and
+// knob, `bypass` (value at a no-op default) dims them, and `enabled=false`
+// renders a non-interactive grey control (effect switched off).
+bool ui_slider_ex(Arena* arena, UIContext* ctx, Rect r, float* value, float min,
+                  float max, const Theme* theme, uint64_t id, bool enabled,
+                  bool modified, bool bypass);
+
+// True when `id` belongs to the currently open popup (owner or one of its
+// items). Used by ui_process_interaction to keep overlay clicks on top.
+bool ui_popup_owns(const UIContext* ctx, uint64_t id);
 void ui_progress(Arena* arena, UIContext* ctx, Rect r, float fraction,
                  Color bg, Color fill);
 void ui_stat_row(Arena* arena, UIContext* ctx, Rect r, const char* label,

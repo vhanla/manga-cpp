@@ -77,6 +77,18 @@ struct UIContext {
     float menu_x = 0.0f;
     float menu_y = 0.0f;
 
+    // Scroll state for tall combo/menu popups (persistent across frames and
+    // reset when a different popup opens).
+    uint64_t popup_scroll_id = 0;
+    float popup_scroll = 0.0f;
+
+    // Owner id + item count of the open popup. While a popup is open only its
+    // own items (ui_hash_int(i, owner)) stay interactive, so widgets drawn
+    // underneath can never receive the click that dismisses or selects in the
+    // overlay (z-order safety).
+    uint64_t popup_owner_id = 0;
+    int popup_item_count = 0;
+
     // Popup rendering layer (queued separately, drawn on top at frame end):
     bool in_popup_layer = false;
     RenderCommand* popup_first_command = nullptr;

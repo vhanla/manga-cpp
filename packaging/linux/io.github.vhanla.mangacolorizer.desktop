@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Manga Colorizer
+GenericName=Manga colorizer
+Comment=Colorize manga pages with sparse color hints using CUDA
+Exec=manga_gui %F
+Icon=mangacolorizer
+Terminal=false
+Categories=Graphics;
+MimeType=image/png;image/jpeg;image/webp;application/x-cbz;application/vnd.comicbook+zip;application/vnd.comicbook-rar;inode/directory;
+StartupWMClass=Manga Colorizer
+Keywords=manga;comic;colorize;colorization;ai;cuda;hints;
+StartupNotify=true
